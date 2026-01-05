@@ -453,6 +453,53 @@ def quaternion_to_euler(quaternions: np.ndarray, degrees: bool = True) -> np.nda
     return euler.reshape(*original_shape, 3)
 
 
+def transform_rotation_delta_between_spaces(
+    delta_quat: np.ndarray,
+    source_pre_rotation: np.ndarray,
+    target_pre_rotation: np.ndarray,
+) -> np.ndarray:
+    """
+    Transform a rotation delta from source joint space to target joint space.
+
+    When retargeting animation between skeletons with different bind poses (pre-rotations),
+    the rotation delta needs to be transformed to account for the different local
+    coordinate systems.
+
+    The transformation is:
+    delta_target = inv(R_target_pre) * R_source_pre * delta_source * inv(R_source_pre) * R_target_pre
+
+    This effectively:
+    1. Transforms delta from source local space to world space
+    2. Then transforms from world space to target local space
+
+    Args:
+        delta_quat: (N, 4) rotation deltas in (x, y, z, w) format
+        source_pre_rotation: (3,) source joint pre-rotation in degrees (XYZ euler)
+        target_pre_rotation: (3,) target joint pre-rotation in degrees (XYZ euler)
+
+    Returns:
+        transformed_delta: (N, 4) rotation deltas in target space
+    """
+    num_frames = delta_quat.shape[0]
+    transformed_delta = np.zeros_like(delta_quat)
+
+    # Convert pre-rotations from euler to rotation objects
+    r_source_pre = Rotation.from_euler('xyz', source_pre_rotation, degrees=True)
+    r_target_pre = Rotation.from_euler('xyz', target_pre_rotation, degrees=True)
+
+    # Compute the transformation: inv(target_pre) * source_pre
+    r_transform = r_target_pre.inv() * r_source_pre
+    r_transform_inv = r_transform.inv()
+
+    for f in range(num_frames):
+        r_delta = Rotation.from_quat(delta_quat[f])
+        # Transform: transform * delta * inv(transform)
+        r_transformed = r_transform * r_delta * r_transform_inv
+        transformed_delta[f] = r_transformed.as_quat()
+
+    return transformed_delta
+
+
 def compute_rotation_deltas(animated_quats: np.ndarray, rest_quats: np.ndarray) -> np.ndarray:
     """
     Compute rotation deltas between animated quaternions and rest pose quaternions.
@@ -655,6 +702,20 @@ def export_mhr_to_fbx_template(
         for idx, target_name in mapped_examples:
             print(f"[FBX Export] Mapping: {joint_names[idx]} (idx {idx}) -> {target_name}")
 
+        # Get MHR pre-rotations for each joint (as euler angles in degrees)
+        mhr_pre_rotations = {}
+        for idx, joint_name in enumerate(joint_names):
+            pre_rot_quat = skeleton.joints[idx].pre_rotation  # (x, y, z, w)
+            pre_rot_euler = Rotation.from_quat(pre_rot_quat).as_euler('xyz', degrees=True)
+            mhr_pre_rotations[idx] = pre_rot_euler
+
+        # Get template pre-rotations for mapped joints
+        template_pre_rotations = {}
+        for idx, target_name in joint_mapping.items():
+            node = all_nodes[target_name]
+            pre_rot = node.PreRotation.Get()
+            template_pre_rotations[idx] = np.array([pre_rot[0], pre_rot[1], pre_rot[2]])
+
         # Clear existing animations
         _clearExistingAnimations(fbxScene)
 
@@ -683,12 +744,29 @@ def export_mhr_to_fbx_template(
             target_node_name = joint_mapping[joint_idx]
             node = all_nodes[target_node_name]
 
+            # Get rotation deltas for this joint
+            joint_rotation_deltas = rotation_delta_quats[:, joint_idx]
+
+            # Transform rotation deltas if pre-rotations differ between MHR and template
+            source_pre_rot = mhr_pre_rotations[joint_idx]
+            target_pre_rot = template_pre_rotations[joint_idx]
+
+            # Check if pre-rotations are significantly different
+            pre_rot_diff = np.abs(source_pre_rot - target_pre_rot)
+            if np.any(pre_rot_diff > 1.0):  # More than 1 degree difference
+                # Transform rotation deltas from MHR space to template space
+                joint_rotation_deltas = transform_rotation_delta_between_spaces(
+                    joint_rotation_deltas,
+                    source_pre_rot,
+                    target_pre_rot,
+                )
+
             # Apply rotation animation
             # Use rotation deltas from rest pose, composed with template's initial rotation
             initial_rot = node.LclRotation.Get()
             initial_euler = np.array([initial_rot[0], initial_rot[1], initial_rot[2]])
             final_rotations = apply_rotation_delta_to_template(
-                rotation_delta_quats[:, joint_idx],
+                joint_rotation_deltas,
                 initial_euler,
             )
 
