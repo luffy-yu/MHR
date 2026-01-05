@@ -378,6 +378,7 @@ def export_mhr_to_fbx_template(
     output_fbx_path: str,
     mhr_model,
     fps: float = 30.0,
+    root_translations: np.ndarray = None,
 ):
     """
     Export MHR animation parameters to an FBX file using a template rig.
@@ -388,6 +389,7 @@ def export_mhr_to_fbx_template(
         output_fbx_path: Path to save the output FBX file
         mhr_model: MHR model instance for parameter transform
         fps: Frame rate for the animation
+        root_translations: Optional (N, 3) array of root translations in meters (for root motion)
     """
     if not FBX_AVAILABLE:
         raise ImportError("FBX SDK is required to export animation to FBX files")
@@ -550,10 +552,22 @@ def export_mhr_to_fbx_template(
                 frameDuration=frameDuration,
             )
 
-            # Skip translation animation for all joints
-            # The MHR local_state translations appear to be world-space positions, not local offsets
-            # The skeleton bone lengths are defined by the FBX template's rest pose
-            # Only rotations should be animated to drive the skinned mesh
+            # Apply root motion to body_world joint only
+            # The MHR local_state translations are world-space positions, not usable for skinning
+            # But we can apply the original root motion from the input animation
+            if joint_name == "body_world" and root_translations is not None:
+                # Convert from meters to centimeters for FBX
+                root_trans_cm = root_translations * 100.0
+                initial_trans = node.LclTranslation.Get()
+                initial_offset = np.array([initial_trans[0], initial_trans[1], initial_trans[2]])
+                final_translations = root_trans_cm + initial_offset
+
+                _animateTranslationKeyFrames(
+                    animLayer=anim_layer,
+                    node=node,
+                    translations=final_translations,
+                    frameDuration=frameDuration,
+                )
 
             animated_joints += 1
 
@@ -608,6 +622,7 @@ def smplx_mesh2mhr_pytorch_single_identity(
     output_dir: str,
     device: torch.device,
     fbx_template_path: str | None = None,
+    root_translations: np.ndarray = None,
 ):
     """
     Convert SMPL(X) meshes to MHR format with single identity.
@@ -618,6 +633,7 @@ def smplx_mesh2mhr_pytorch_single_identity(
         output_dir: Output directory for results
         device: PyTorch device
         fbx_template_path: Optional path to FBX template for output
+        root_translations: Optional root motion translations (N, 3) in meters
     """
     os.makedirs(output_dir, exist_ok=True)
 
@@ -679,12 +695,15 @@ def smplx_mesh2mhr_pytorch_single_identity(
         output_fbx_path = os.path.join(output_dir, f"{output_fbx_name}_animated.fbx")
 
         print(f"\n[FBX Template] Exporting animation to: {output_fbx_path}")
+        if root_translations is not None:
+            print(f"[FBX Template] Root motion: {root_translations.shape[0]} frames, range X=[{root_translations[:, 0].min():.2f}, {root_translations[:, 0].max():.2f}]m")
         export_mhr_to_fbx_template(
             mhr_parameters=conversion_results.result_parameters,
             template_fbx_path=fbx_template_path,
             output_fbx_path=output_fbx_path,
             mhr_model=mhr_model,
             fps=30.0,
+            root_translations=root_translations,
         )
 
     print(f"Output saved to: {output_dir}")
@@ -812,6 +831,13 @@ Examples:
         # Load parameters from npy
         smplx_paras = get_smplx_params_from_npy(args.input, smplx_model, device)
 
+    # Extract root translations if available
+    root_trans = None
+    if "transl" in smplx_paras:
+        root_trans = smplx_paras["transl"]
+        if hasattr(root_trans, 'cpu'):
+            root_trans = root_trans.detach().cpu().numpy()
+
     # Run conversion
     smplx_mesh2mhr_pytorch_single_identity(
         smplx_paras=smplx_paras,
@@ -819,6 +845,7 @@ Examples:
         output_dir=args.output,
         device=device,
         fbx_template_path=args.fbx_template,
+        root_translations=root_trans,
     )
 
 
