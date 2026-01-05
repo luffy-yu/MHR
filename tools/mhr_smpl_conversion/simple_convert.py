@@ -40,6 +40,150 @@ _DEFAULT_SMPLX_MODEL = os.path.join(
 _DEFAULT_INPUT_FILE = "./data/example_smplx_poses.npy"
 _DEFAULT_OUTPUT_DIR = "./output"
 
+# MHR to high_fidelity_rig joint name mapping
+# MHR uses lowercase with underscores, high_fidelity_rig uses CamelCase
+MHR_TO_HIGH_FIDELITY_MAPPING = {
+    # Root/Hips
+    "body_world": None,  # No equivalent in high_fidelity_rig
+    "root": "Hips",  # MHR 'root' maps to 'Hips' in high_fidelity_rig
+
+    # Left Leg
+    "l_upleg": "LeftLegUpper",
+    "l_lowleg": "LeftLegLower",
+    "l_foot": "LeftFootAnkle",
+    "l_ball": "LeftFootBall",
+    "l_lowleg_twist1_proc": "LeftLegLowerTwist1_jnt",
+    "l_lowleg_twist2_proc": "LeftLegLowerTwist2_jnt",
+    "l_lowleg_twist3_proc": "LeftLegLowerTwist3_jnt",
+    "l_upleg_twist1_proc": "LeftLegUpperTwist1_jnt",
+    "l_upleg_twist2_proc": "LeftLegUpperTwist2_jnt",
+    "l_upleg_twist3_proc": "LeftLegUpperTwist3_jnt",
+
+    # Right Leg
+    "r_upleg": "RightLegUpper",
+    "r_lowleg": "RightLegLower",
+    "r_foot": "RightFootAnkle",
+    "r_ball": "RightFootBall",
+    "r_lowleg_twist1_proc": "RightLegLowerTwist1_jnt",
+    "r_lowleg_twist2_proc": "RightLegLowerTwist2_jnt",
+    "r_lowleg_twist3_proc": "RightLegLowerTwist3_jnt",
+    "r_upleg_twist1_proc": "RightLegUpperTwist1_jnt",
+    "r_upleg_twist2_proc": "RightLegUpperTwist2_jnt",
+    "r_upleg_twist3_proc": "RightLegUpperTwist3_jnt",
+
+    # Spine
+    "c_spine0": "SpineLower",
+    "c_spine1": "SpineMiddle",
+    "c_spine2": "SpineUpper",
+    "c_spine3": "Chest",
+
+    # Neck/Head
+    "c_neck": "Neck",
+    "c_head": "Head",
+    "c_jaw": "Jaw",
+    "c_tongue0": "Tongue",
+
+    # Left Arm
+    "l_clavicle": "LeftShoulder",
+    "l_uparm": "LeftArmUpper",
+    "l_lowarm": "LeftArmLower",
+    "l_wrist": "LeftHandWrist",
+    "l_lowarm_twist1_proc": "LeftArmLowerTwist1_jnt",
+    "l_lowarm_twist2_proc": "LeftArmLowerTwist2_jnt",
+    "l_lowarm_twist3_proc": "LeftArmLowerTwist3_jnt",
+    "l_uparm_twist1_proc": "LeftArmUpperTwist1",
+    "l_uparm_twist2_proc": "LeftArmUpperTwist2",
+    "l_uparm_twist3_proc": "LeftArmUpperTwist3",
+
+    # Right Arm
+    "r_clavicle": "RightShoulder",
+    "r_uparm": "RightArmUpper",
+    "r_lowarm": "RightArmLower",
+    "r_wrist": "RightHandWrist",
+    "r_lowarm_twist1_proc": "RightArmLowerTwist1_jnt",
+    "r_lowarm_twist2_proc": "RightArmLowerTwist2_jnt",
+    "r_lowarm_twist3_proc": "RightArmLowerTwist3_jnt",
+    "r_uparm_twist1_proc": "RightArmUpperTwist1",
+    "r_uparm_twist2_proc": "RightArmUpperTwist2",
+    "r_uparm_twist3_proc": "RightArmUpperTwist3",
+
+    # Left Hand
+    "l_thumb0": "LeftHandThumbTrapezium",
+    "l_thumb1": "LeftHandThumbMeta",
+    "l_thumb2": "LeftHandThumbProximal",
+    "l_thumb3": "LeftHandThumbDistal",
+    "l_index1": "LeftHandIndexProximal",
+    "l_index2": "LeftHandIndexIntermediate",
+    "l_index3": "LeftHandIndexDistal",
+    "l_middle1": "LeftHandMiddleProximal",
+    "l_middle2": "LeftHandMiddleIntermediate",
+    "l_middle3": "LeftHandMiddleDistal",
+    "l_ring1": "LeftHandRingProximal",
+    "l_ring2": "LeftHandRingIntermediate",
+    "l_ring3": "LeftHandRingDistal",
+    "l_pinky0": "LeftHandPinkyMeta",
+    "l_pinky1": "LeftHandPinkyProximal",
+    "l_pinky2": "LeftHandPinkyIntermediate",
+    "l_pinky3": "LeftHandPinkyDistal",
+
+    # Right Hand
+    "r_thumb0": "RightHandThumbTrapezium",
+    "r_thumb1": "RightHandThumbMeta",
+    "r_thumb2": "RightHandThumbProximal",
+    "r_thumb3": "RightHandThumbDistal",
+    "r_index1": "RightHandIndexProximal",
+    "r_index2": "RightHandIndexIntermediate",
+    "r_index3": "RightHandIndexDistal",
+    "r_middle1": "RightHandMiddleProximal",
+    "r_middle2": "RightHandMiddleIntermediate",
+    "r_middle3": "RightHandMiddleDistal",
+    "r_ring1": "RightHandRingProximal",
+    "r_ring2": "RightHandRingIntermediate",
+    "r_ring3": "RightHandRingDistal",
+    "r_pinky0": "RightHandPinkyMeta",
+    "r_pinky1": "RightHandPinkyProximal",
+    "r_pinky2": "RightHandPinkyIntermediate",
+    "r_pinky3": "RightHandPinkyDistal",
+
+    # Eyes
+    "l_eye": "LeftEye",
+    "r_eye": "RightEye",
+}
+
+
+def _get_joint_mapping(template_nodes: dict, mhr_joint_names: list) -> dict:
+    """
+    Create a mapping from MHR joint indices to template node names.
+
+    Tries multiple strategies:
+    1. Direct name match (MHR name == template name)
+    2. High fidelity rig mapping (MHR name -> high_fidelity_rig name)
+
+    Args:
+        template_nodes: Dictionary of template FBX node names to nodes
+        mhr_joint_names: List of MHR joint names
+
+    Returns:
+        Dictionary mapping MHR joint index to template node name
+    """
+    mapping = {}
+
+    for idx, mhr_name in enumerate(mhr_joint_names):
+        # Strategy 1: Direct match
+        if mhr_name in template_nodes:
+            mapping[idx] = mhr_name
+            continue
+
+        # Strategy 2: High fidelity rig mapping
+        if mhr_name in MHR_TO_HIGH_FIDELITY_MAPPING:
+            hf_name = MHR_TO_HIGH_FIDELITY_MAPPING[mhr_name]
+            if hf_name is not None and hf_name in template_nodes:
+                mapping[idx] = hf_name
+                continue
+
+    return mapping
+
+
 # SMPL-H joint names (as used in wooden model FBX)
 SMPLH_JOINT_NAMES = [
     "Pelvis", "L_Hip", "R_Hip", "Spine1", "L_Knee", "R_Knee", "Spine2",
@@ -502,15 +646,14 @@ def export_mhr_to_fbx_template(
         print(f"[FBX Export] Found {len(all_nodes)} nodes in template")
         print(f"[FBX Export] Template node names: {list(all_nodes.keys())[:10]}...")
 
-        # Debug: Print template's root joint initial position
-        if joint_names[0] in all_nodes:
-            root_node = all_nodes[joint_names[0]]
-            root_trans = root_node.LclTranslation.Get()
-            print(f"[FBX Export] Template '{joint_names[0]}' initial translation: ({root_trans[0]:.2f}, {root_trans[1]:.2f}, {root_trans[2]:.2f})")
-        if joint_names[1] in all_nodes:
-            root_node = all_nodes[joint_names[1]]
-            root_trans = root_node.LclTranslation.Get()
-            print(f"[FBX Export] Template '{joint_names[1]}' initial translation: ({root_trans[0]:.2f}, {root_trans[1]:.2f}, {root_trans[2]:.2f})")
+        # Create joint mapping from MHR to template
+        joint_mapping = _get_joint_mapping(all_nodes, joint_names)
+        print(f"[FBX Export] Mapped {len(joint_mapping)} joints from MHR to template")
+
+        # Debug: Print some mappings
+        mapped_examples = list(joint_mapping.items())[:5]
+        for idx, target_name in mapped_examples:
+            print(f"[FBX Export] Mapping: {joint_names[idx]} (idx {idx}) -> {target_name}")
 
         # Clear existing animations
         _clearExistingAnimations(fbxScene)
@@ -528,13 +671,17 @@ def export_mhr_to_fbx_template(
         time_end.SetSecondDouble((num_frames - 1) * frameDuration)
         anim_stack.SetLocalTimeSpan(fbx.FbxTimeSpan(time_start, time_end))
 
-        # Apply animation to each joint
+        # Apply animation to each joint using the mapping
         animated_joints = 0
+        root_motion_applied = False
+
         for joint_idx, joint_name in enumerate(joint_names):
-            if joint_name not in all_nodes:
+            # Use joint mapping to find the target node name
+            if joint_idx not in joint_mapping:
                 continue
 
-            node = all_nodes[joint_name]
+            target_node_name = joint_mapping[joint_idx]
+            node = all_nodes[target_node_name]
 
             # Apply rotation animation
             # Use rotation deltas from rest pose, composed with template's initial rotation
@@ -552,10 +699,9 @@ def export_mhr_to_fbx_template(
                 frameDuration=frameDuration,
             )
 
-            # Apply root motion to body_world joint only
-            # The MHR local_state translations are world-space positions, not usable for skinning
-            # But we can apply the original root motion from the input animation
-            if joint_name == "body_world" and root_translations is not None:
+            # Apply root motion to body_world or root joint
+            # For high_fidelity_rig, body_world doesn't exist, so apply to Hips (mapped from root)
+            if joint_name in ("body_world", "root") and root_translations is not None and not root_motion_applied:
                 # Convert from meters to centimeters for FBX
                 root_trans_cm = root_translations * 100.0
                 initial_trans = node.LclTranslation.Get()
@@ -568,6 +714,8 @@ def export_mhr_to_fbx_template(
                     translations=final_translations,
                     frameDuration=frameDuration,
                 )
+                root_motion_applied = True
+                print(f"[FBX Export] Applied root motion to '{target_node_name}'")
 
             animated_joints += 1
 
