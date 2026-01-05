@@ -747,19 +747,21 @@ def export_mhr_to_fbx_template(
             # Get rotation deltas for this joint
             joint_rotation_deltas = rotation_delta_quats[:, joint_idx]
 
-            # Transform rotation deltas if pre-rotations differ between MHR and template
-            source_pre_rot = mhr_pre_rotations[joint_idx]
-            target_pre_rot = template_pre_rotations[joint_idx]
+            # Only transform rotation deltas for the root joint (Hips) when pre-rotations differ
+            # Child joints inherit the coordinate system, so their deltas work correctly without transformation
+            if joint_name == "root" and joint_idx in template_pre_rotations:
+                source_pre_rot = mhr_pre_rotations[joint_idx]
+                target_pre_rot = template_pre_rotations[joint_idx]
 
-            # Check if pre-rotations are significantly different
-            pre_rot_diff = np.abs(source_pre_rot - target_pre_rot)
-            if np.any(pre_rot_diff > 1.0):  # More than 1 degree difference
-                # Transform rotation deltas from MHR space to template space
-                joint_rotation_deltas = transform_rotation_delta_between_spaces(
-                    joint_rotation_deltas,
-                    source_pre_rot,
-                    target_pre_rot,
-                )
+                # Check if pre-rotations are significantly different
+                pre_rot_diff = np.abs(source_pre_rot - target_pre_rot)
+                if np.any(pre_rot_diff > 1.0):  # More than 1 degree difference
+                    # Transform rotation deltas from MHR space to template space
+                    joint_rotation_deltas = transform_rotation_delta_between_spaces(
+                        joint_rotation_deltas,
+                        source_pre_rot,
+                        target_pre_rot,
+                    )
 
             # Apply rotation animation
             # Use rotation deltas from rest pose, composed with template's initial rotation
