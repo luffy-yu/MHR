@@ -472,6 +472,15 @@ def export_mhr_to_fbx_template(
     # Get joint names from skeleton
     joint_names = skeleton.joint_names
 
+    # Debug: Print first few joint names and their rest translations
+    print(f"[FBX Export] First 5 joint names: {joint_names[:5]}")
+    print(f"[FBX Export] body_world (idx 0) rest translation (m): {rest_translations[0]}")
+    print(f"[FBX Export] root (idx 1) rest translation (m): {rest_translations[1]}")
+    print(f"[FBX Export] root (idx 1) frame 0 translation (m): {translations[0, 1]}")
+    print(f"[FBX Export] root (idx 1) frame 50 translation (m): {translations[50, 1]}")
+    print(f"[FBX Export] root (idx 1) frame 0 translation delta (m): {translation_deltas[0, 1]}")
+    print(f"[FBX Export] root (idx 1) frame 50 translation delta (m): {translation_deltas[50, 1]}")
+
     # Load and process FBX
     fbxManager = fbx.FbxManager.Create()
     ios = fbx.FbxIOSettings.Create(fbxManager, fbx.IOSROOT)
@@ -489,6 +498,17 @@ def export_mhr_to_fbx_template(
         all_nodes = _collectAllNodes(rootNode)
 
         print(f"[FBX Export] Found {len(all_nodes)} nodes in template")
+        print(f"[FBX Export] Template node names: {list(all_nodes.keys())[:10]}...")
+
+        # Debug: Print template's root joint initial position
+        if joint_names[0] in all_nodes:
+            root_node = all_nodes[joint_names[0]]
+            root_trans = root_node.LclTranslation.Get()
+            print(f"[FBX Export] Template '{joint_names[0]}' initial translation: ({root_trans[0]:.2f}, {root_trans[1]:.2f}, {root_trans[2]:.2f})")
+        if joint_names[1] in all_nodes:
+            root_node = all_nodes[joint_names[1]]
+            root_trans = root_node.LclTranslation.Get()
+            print(f"[FBX Export] Template '{joint_names[1]}' initial translation: ({root_trans[0]:.2f}, {root_trans[1]:.2f}, {root_trans[2]:.2f})")
 
         # Clear existing animations
         _clearExistingAnimations(fbxScene)
@@ -530,20 +550,10 @@ def export_mhr_to_fbx_template(
                 frameDuration=frameDuration,
             )
 
-            # Apply translation animation
-            # Skip translation for root joint (joint_idx 0) to preserve template's ground placement
-            # Only apply translation deltas to non-root joints
-            if joint_idx != 0:
-                initial_trans = node.LclTranslation.Get()
-                initial_offset = np.array([initial_trans[0], initial_trans[1], initial_trans[2]])
-                final_translations = translation_deltas[:, joint_idx] + initial_offset
-
-                _animateTranslationKeyFrames(
-                    animLayer=anim_layer,
-                    node=node,
-                    translations=final_translations,
-                    frameDuration=frameDuration,
-                )
+            # Skip translation animation for all joints
+            # The MHR local_state translations appear to be world-space positions, not local offsets
+            # The skeleton bone lengths are defined by the FBX template's rest pose
+            # Only rotations should be animated to drive the skinned mesh
 
             animated_joints += 1
 
