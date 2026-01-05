@@ -12,6 +12,9 @@ Usage:
 
     # Using animated FBX file with explicit SMPLX model:
     python simple_convert.py --smplx /path/to/animated.fbx --smplx-model /path/to/SMPLX_NEUTRAL.npz -o ./output
+
+    # Export animation to a custom FBX template (e.g., high fidelity rig):
+    python simple_convert.py --smplx /path/to/animated.fbx --fbx-template /path/to/high_fidelity_rig.fbx -o ./output
 """
 
 import argparse
@@ -61,6 +64,15 @@ def euler_to_axis_angle(euler_angles: np.ndarray) -> np.ndarray:
     r = Rotation.from_euler('xyz', euler_flat, degrees=True)
     axis_angle = r.as_rotvec()
     return axis_angle.reshape(original_shape)
+
+
+def axis_angle_to_euler(axis_angle: np.ndarray) -> np.ndarray:
+    """Convert axis-angle representation to Euler angles (degrees, XYZ order)."""
+    original_shape = axis_angle.shape
+    axis_angle_flat = axis_angle.reshape(-1, 3)
+    r = Rotation.from_rotvec(axis_angle_flat)
+    euler = r.as_euler('xyz', degrees=True)
+    return euler.reshape(original_shape)
 
 
 # FBX SDK helpers
@@ -245,6 +257,308 @@ def extract_smplx_params_from_fbx(
         fbxManager.Destroy()
 
 
+def _clearExistingAnimations(fbxScene):
+    """Remove all existing animation stacks from the scene."""
+    anim_stack_count = fbxScene.GetSrcObjectCount(fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId))
+    for i in range(anim_stack_count - 1, -1, -1):
+        anim_stack = fbxScene.GetSrcObject(fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId), i)
+        if anim_stack:
+            anim_stack.Destroy()
+
+
+def _animateSingleChannel(animLayer, component, name, values, frameDuration):
+    """Animate a single channel (X, Y, or Z) with keyframes."""
+    ncomp = {"X": 0, "Y": 1, "Z": 2}.get(name, 0)
+    time = fbx.FbxTime()
+    curve = component.GetCurve(animLayer, name, True)
+    curve.KeyModifyBegin()
+    for nth in range(len(values)):
+        time.SetSecondDouble(nth * frameDuration)
+        keyIndex = curve.KeyAdd(time)[0]
+        curve.KeySetValue(keyIndex, values[nth][ncomp])
+        curve.KeySetInterpolation(keyIndex, fbx.FbxAnimCurveDef.EInterpolationType.eInterpolationLinear)
+    curve.KeyModifyEnd()
+
+
+def _animateTranslationKeyFrames(animLayer, node, translations, frameDuration):
+    """Animate translation keyframes for a node."""
+    translations = np.asarray(translations, dtype=np.float64)
+    if len(translations.shape) == 1:
+        translations = translations.reshape(1, -1)
+    _animateSingleChannel(animLayer, node.LclTranslation, "X", translations, frameDuration)
+    _animateSingleChannel(animLayer, node.LclTranslation, "Y", translations, frameDuration)
+    _animateSingleChannel(animLayer, node.LclTranslation, "Z", translations, frameDuration)
+
+
+def _animateRotationKeyFrames(animLayer, node, euler_angles, frameDuration):
+    """Animate rotation keyframes for a node using euler angles."""
+    euler_angles = np.asarray(euler_angles, dtype=np.float64)
+    if len(euler_angles.shape) == 1:
+        euler_angles = euler_angles.reshape(1, -1)
+    _animateSingleChannel(animLayer, node.LclRotation, "X", euler_angles, frameDuration)
+    _animateSingleChannel(animLayer, node.LclRotation, "Y", euler_angles, frameDuration)
+    _animateSingleChannel(animLayer, node.LclRotation, "Z", euler_angles, frameDuration)
+
+
+def quaternion_to_euler(quaternions: np.ndarray, degrees: bool = True) -> np.ndarray:
+    """Convert quaternions to Euler angles."""
+    original_shape = quaternions.shape[:-1]
+    quat_flat = quaternions.reshape(-1, 4)
+    r = Rotation.from_quat(quat_flat)  # scipy expects (x, y, z, w)
+    euler = r.as_euler('xyz', degrees=degrees)
+    return euler.reshape(*original_shape, 3)
+
+
+def compute_rotation_deltas(animated_quats: np.ndarray, rest_quats: np.ndarray) -> np.ndarray:
+    """
+    Compute rotation deltas between animated quaternions and rest pose quaternions.
+
+    Args:
+        animated_quats: (N, J, 4) animated quaternions in (x, y, z, w) format
+        rest_quats: (J, 4) rest pose quaternions in (x, y, z, w) format
+
+    Returns:
+        delta_quats: (N, J, 4) rotation deltas in (x, y, z, w) format
+
+    The delta represents the rotation that transforms from rest pose to animated pose:
+    q_animated = q_rest * q_delta (in local space)
+    Therefore: q_delta = inverse(q_rest) * q_animated
+    """
+    num_frames, num_joints, _ = animated_quats.shape
+    delta_quats = np.zeros_like(animated_quats)
+
+    for j in range(num_joints):
+        # Get rest rotation for this joint
+        r_rest = Rotation.from_quat(rest_quats[j])
+        r_rest_inv = r_rest.inv()
+
+        for f in range(num_frames):
+            # Get animated rotation for this joint at this frame
+            r_anim = Rotation.from_quat(animated_quats[f, j])
+            # Compute delta: q_delta = q_rest_inv * q_animated
+            r_delta = r_rest_inv * r_anim
+            delta_quats[f, j] = r_delta.as_quat()
+
+    return delta_quats
+
+
+def apply_rotation_delta_to_template(
+    delta_quats: np.ndarray,
+    template_euler: np.ndarray,
+) -> np.ndarray:
+    """
+    Apply rotation deltas to template's initial euler angles.
+
+    Args:
+        delta_quats: (N, 4) rotation deltas in (x, y, z, w) format
+        template_euler: (3,) template's initial euler angles in degrees
+
+    Returns:
+        final_euler: (N, 3) final euler angles in degrees
+    """
+    num_frames = delta_quats.shape[0]
+    final_euler = np.zeros((num_frames, 3))
+
+    # Convert template euler to rotation
+    r_template = Rotation.from_euler('xyz', template_euler, degrees=True)
+
+    for f in range(num_frames):
+        # Get delta rotation
+        r_delta = Rotation.from_quat(delta_quats[f])
+        # Apply: final = template * delta
+        r_final = r_template * r_delta
+        final_euler[f] = r_final.as_euler('xyz', degrees=True)
+
+    return final_euler
+
+
+def export_mhr_to_fbx_template(
+    mhr_parameters: dict,
+    template_fbx_path: str,
+    output_fbx_path: str,
+    mhr_model,
+    fps: float = 30.0,
+):
+    """
+    Export MHR animation parameters to an FBX file using a template rig.
+
+    Args:
+        mhr_parameters: Dictionary containing MHR parameters (lbs_model_params, identity_coeffs, face_expr_coeffs)
+        template_fbx_path: Path to the FBX template file (e.g., high_fidelity_rig.fbx or lod1.fbx)
+        output_fbx_path: Path to save the output FBX file
+        mhr_model: MHR model instance for parameter transform
+        fps: Frame rate for the animation
+    """
+    if not FBX_AVAILABLE:
+        raise ImportError("FBX SDK is required to export animation to FBX files")
+
+    import pymomentum.geometry as pym_geometry
+
+    print(f"[FBX Export] Loading template: {template_fbx_path}")
+
+    # Get MHR character and skeleton
+    character = mhr_model.character
+    skeleton = character.skeleton
+    param_transform = character.parameter_transform
+
+    # Get parameters
+    lbs_model_params = mhr_parameters.get("lbs_model_params")
+    if lbs_model_params is None:
+        print("[FBX Export] Warning: No lbs_model_params found in MHR results")
+        print("[FBX Export] Available keys:", list(mhr_parameters.keys()))
+        return
+
+    # Convert to numpy if tensor
+    if hasattr(lbs_model_params, 'cpu'):
+        lbs_model_params = lbs_model_params.detach().cpu().numpy()
+
+    identity_coeffs = mhr_parameters.get("identity_coeffs")
+    if identity_coeffs is not None and hasattr(identity_coeffs, 'cpu'):
+        identity_coeffs = identity_coeffs.detach().cpu().numpy()
+
+    face_expr_coeffs = mhr_parameters.get("face_expr_coeffs")
+    if face_expr_coeffs is not None and hasattr(face_expr_coeffs, 'cpu'):
+        face_expr_coeffs = face_expr_coeffs.detach().cpu().numpy()
+
+    num_frames = lbs_model_params.shape[0]
+
+    # Set default coefficients if not provided
+    if identity_coeffs is None:
+        identity_coeffs = np.zeros((num_frames, 45), dtype=np.float32)
+    if face_expr_coeffs is None:
+        face_expr_coeffs = np.zeros((num_frames, 72), dtype=np.float32)
+
+    # Combine into full model parameters: lbs + identity + face_expr
+    full_model_params = np.concatenate([
+        lbs_model_params,
+        identity_coeffs,
+        face_expr_coeffs,
+    ], axis=1)
+
+    print(f"[FBX Export] Model params shape: {full_model_params.shape}")
+
+    # Convert to joint parameters using pymomentum
+    model_params_torch = torch.tensor(full_model_params, dtype=torch.float32)
+    joint_params = param_transform.apply(model_params_torch)
+
+    # Get local skeleton state (includes quaternion rotations)
+    local_state = pym_geometry.joint_parameters_to_local_skeleton_state(character, joint_params)
+    # local_state shape: (N, num_joints, 8) where 8 = tx,ty,tz,rx,ry,rz,rw,s
+
+    # Also get the rest pose local state to compute deltas
+    rest_model_params = np.zeros((1, full_model_params.shape[1]), dtype=np.float32)
+    rest_model_params_torch = torch.tensor(rest_model_params, dtype=torch.float32)
+    rest_joint_params = param_transform.apply(rest_model_params_torch)
+    rest_local_state = pym_geometry.joint_parameters_to_local_skeleton_state(character, rest_joint_params)
+
+    local_state_np = local_state.numpy()
+    rest_local_state_np = rest_local_state.numpy()
+    num_joints = local_state_np.shape[1]
+
+    print(f"[FBX Export] Exporting {num_frames} frames, {num_joints} joints at {fps} fps")
+
+    # Extract translations and quaternions
+    translations = local_state_np[:, :, :3]  # (N, J, 3)
+    rest_translations = rest_local_state_np[0, :, :3]  # (J, 3)
+    quaternions = local_state_np[:, :, 3:7]  # (N, J, 4) - (rx, ry, rz, rw)
+    rest_quaternions = rest_local_state_np[0, :, 3:7]  # (J, 4)
+
+    # Compute translation deltas from rest pose
+    translation_deltas = translations - rest_translations[np.newaxis, :, :]  # (N, J, 3)
+
+    # Compute rotation deltas from rest pose
+    rotation_delta_quats = compute_rotation_deltas(quaternions, rest_quaternions)  # (N, J, 4)
+
+    # Get joint names from skeleton
+    joint_names = skeleton.joint_names
+
+    # Load and process FBX
+    fbxManager = fbx.FbxManager.Create()
+    ios = fbx.FbxIOSettings.Create(fbxManager, fbx.IOSROOT)
+    fbxManager.SetIOSettings(ios)
+
+    try:
+        # Load the template
+        fbxScene = _loadFbxScene(fbxManager, template_fbx_path)
+
+        # Set time mode
+        timeMode = fbx.FbxTime().ConvertFrameRateToTimeMode(fps)
+        fbxScene.GetGlobalSettings().SetTimeMode(timeMode)
+
+        rootNode = fbxScene.GetRootNode()
+        all_nodes = _collectAllNodes(rootNode)
+
+        print(f"[FBX Export] Found {len(all_nodes)} nodes in template")
+
+        # Clear existing animations
+        _clearExistingAnimations(fbxScene)
+
+        # Create animation stack and layer
+        frameDuration = 1.0 / fps
+        anim_stack = fbx.FbxAnimStack.Create(fbxScene, "MHR_Animation")
+        anim_layer = fbx.FbxAnimLayer.Create(fbxScene, "BaseLayer")
+        anim_stack.AddMember(anim_layer)
+
+        # Apply animation to each joint
+        animated_joints = 0
+        for joint_idx, joint_name in enumerate(joint_names):
+            if joint_name not in all_nodes:
+                continue
+
+            node = all_nodes[joint_name]
+
+            # Apply rotation animation
+            # Use rotation deltas from rest pose, composed with template's initial rotation
+            initial_rot = node.LclRotation.Get()
+            initial_euler = np.array([initial_rot[0], initial_rot[1], initial_rot[2]])
+            final_rotations = apply_rotation_delta_to_template(
+                rotation_delta_quats[:, joint_idx],
+                initial_euler,
+            )
+
+            _animateRotationKeyFrames(
+                animLayer=anim_layer,
+                node=node,
+                euler_angles=final_rotations,
+                frameDuration=frameDuration,
+            )
+
+            # Apply translation animation
+            # Use translation deltas from rest pose, added to template's initial offset
+            initial_trans = node.LclTranslation.Get()
+            initial_offset = np.array([initial_trans[0], initial_trans[1], initial_trans[2]])
+            final_translations = translation_deltas[:, joint_idx] + initial_offset
+
+            _animateTranslationKeyFrames(
+                animLayer=anim_layer,
+                node=node,
+                translations=final_translations,
+                frameDuration=frameDuration,
+            )
+
+            animated_joints += 1
+
+        print(f"[FBX Export] Animated {animated_joints} joints")
+
+        # Save the FBX file
+        exporter = fbx.FbxExporter.Create(fbxManager, "")
+        ios_out = fbxManager.GetIOSettings()
+        ios_out.SetBoolProp(fbx.EXP_FBX_EMBEDDED, True)
+        ios_out.SetBoolProp(fbx.EXP_FBX_MATERIAL, True)
+        ios_out.SetBoolProp(fbx.EXP_FBX_TEXTURE, True)
+
+        if not exporter.Initialize(output_fbx_path, -1, ios_out):
+            raise Exception(f"Failed to initialize FBX exporter: {exporter.GetStatus().GetErrorString()}")
+
+        exporter.Export(fbxScene)
+        exporter.Destroy()
+
+        print(f"[FBX Export] Saved to: {output_fbx_path}")
+
+    finally:
+        fbxManager.Destroy()
+
+
 def get_smplx_params_from_npy(
     npy_path: str,
     smplx_model,
@@ -274,8 +588,18 @@ def smplx_mesh2mhr_pytorch_single_identity(
     smplx_model,
     output_dir: str,
     device: torch.device,
+    fbx_template_path: str | None = None,
 ):
-    """Convert SMPL(X) meshes to MHR format with single identity."""
+    """
+    Convert SMPL(X) meshes to MHR format with single identity.
+
+    Args:
+        smplx_paras: SMPLX parameters dictionary
+        smplx_model: SMPLX model instance
+        output_dir: Output directory for results
+        device: PyTorch device
+        fbx_template_path: Optional path to FBX template for output
+    """
     os.makedirs(output_dir, exist_ok=True)
 
     # Compute the SMPLX meshes with single identity and export them
@@ -302,7 +626,7 @@ def smplx_mesh2mhr_pytorch_single_identity(
     input_smpl_vertices = torch.stack(input_smpl_vertices, dim=0)
 
     # Core conversion code
-    print("Loading MHR model...")
+    print("Loading default MHR model (LOD 1)...")
     mhr_model = MHR.from_files(lod=1, device=device)
 
     print("Creating converter...")
@@ -324,11 +648,25 @@ def smplx_mesh2mhr_pytorch_single_identity(
     print("Conversion errors:")
     print(conversion_results.result_errors)
 
-    # Save the results
+    # Save the PLY results
     print(f"Exporting {len(conversion_results.result_meshes)} MHR meshes...")
     for i, mesh in enumerate(conversion_results.result_meshes):
         mesh.vertices /= 100.0
         mesh.export(f"{output_dir}/{i:03d}_result_mhr.ply")
+
+    # Export to FBX template if provided
+    if fbx_template_path is not None:
+        output_fbx_name = os.path.splitext(os.path.basename(fbx_template_path))[0]
+        output_fbx_path = os.path.join(output_dir, f"{output_fbx_name}_animated.fbx")
+
+        print(f"\n[FBX Template] Exporting animation to: {output_fbx_path}")
+        export_mhr_to_fbx_template(
+            mhr_parameters=conversion_results.result_parameters,
+            template_fbx_path=fbx_template_path,
+            output_fbx_path=output_fbx_path,
+            mhr_model=mhr_model,
+            fps=30.0,
+        )
 
     print(f"Output saved to: {output_dir}")
     return conversion_results.result_parameters
@@ -348,6 +686,9 @@ Examples:
 
   # Using SMPLX model file with pose input:
   python simple_convert.py --smplx /path/to/SMPLX_NEUTRAL.npz -i /path/to/poses.npy -o ./output
+
+  # Export animation to a custom FBX template (e.g., high fidelity rig):
+  python simple_convert.py --smplx /path/to/animated.fbx --fbx-template /path/to/high_fidelity_rig.fbx -o ./output
 """,
     )
 
@@ -380,6 +721,15 @@ Examples:
         required=False,
         default=_DEFAULT_OUTPUT_DIR,
         help="Output directory for results.",
+    )
+
+    parser.add_argument(
+        "--fbx-template",
+        type=str,
+        required=False,
+        default=None,
+        help="Path to FBX template file for output (e.g., high_fidelity_rig.fbx). "
+             "The converted MHR animation will be exported to this rig format.",
     )
 
     args = parser.parse_args()
@@ -449,6 +799,7 @@ Examples:
         smplx_model=smplx_model,
         output_dir=args.output,
         device=device,
+        fbx_template_path=args.fbx_template,
     )
 
 
