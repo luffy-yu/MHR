@@ -499,6 +499,13 @@ def export_mhr_to_fbx_template(
         anim_layer = fbx.FbxAnimLayer.Create(fbxScene, "BaseLayer")
         anim_stack.AddMember(anim_layer)
 
+        # Set the animation time span to match the actual duration
+        time_start = fbx.FbxTime()
+        time_end = fbx.FbxTime()
+        time_start.SetSecondDouble(0.0)
+        time_end.SetSecondDouble((num_frames - 1) * frameDuration)
+        anim_stack.SetLocalTimeSpan(fbx.FbxTimeSpan(time_start, time_end))
+
         # Apply animation to each joint
         animated_joints = 0
         for joint_idx, joint_name in enumerate(joint_names):
@@ -524,17 +531,19 @@ def export_mhr_to_fbx_template(
             )
 
             # Apply translation animation
-            # Use translation deltas from rest pose, added to template's initial offset
-            initial_trans = node.LclTranslation.Get()
-            initial_offset = np.array([initial_trans[0], initial_trans[1], initial_trans[2]])
-            final_translations = translation_deltas[:, joint_idx] + initial_offset
+            # Skip translation for root joint (joint_idx 0) to preserve template's ground placement
+            # Only apply translation deltas to non-root joints
+            if joint_idx != 0:
+                initial_trans = node.LclTranslation.Get()
+                initial_offset = np.array([initial_trans[0], initial_trans[1], initial_trans[2]])
+                final_translations = translation_deltas[:, joint_idx] + initial_offset
 
-            _animateTranslationKeyFrames(
-                animLayer=anim_layer,
-                node=node,
-                translations=final_translations,
-                frameDuration=frameDuration,
-            )
+                _animateTranslationKeyFrames(
+                    animLayer=anim_layer,
+                    node=node,
+                    translations=final_translations,
+                    frameDuration=frameDuration,
+                )
 
             animated_joints += 1
 
