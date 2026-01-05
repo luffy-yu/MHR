@@ -385,7 +385,7 @@ Examples:
     args = parser.parse_args()
 
     # Device setup
-    device = torch.device("cpu")  # Use CPU for stability
+    device = torch.device("cuda:0" if torch.cuda.is_available() else torch.device("cpu"))
     print(f"Using device: {device}")
 
     # Check if input is FBX
