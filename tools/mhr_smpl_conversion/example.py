@@ -14,6 +14,10 @@
 
 """
 pixi run python example.py --smpl path/to/smpl/model.pkl --smplx path/to/smplx/model.pkl -o output_dir
+
+Supports both SMPLX model files (.npz, .pkl) and FBX files with SMPLH animation:
+  pixi run python example.py --smplx path/to/SMPLX_NEUTRAL.npz -o output_dir
+  pixi run python example.py --smplx path/to/animated.fbx -o output_dir
 """
 
 
@@ -22,6 +26,7 @@ import os
 
 import numpy as np
 import smplx
+from scipy.spatial.transform import Rotation
 
 import torch
 import trimesh
@@ -33,6 +38,237 @@ _SAM3D_BODY_OUTPUT_DIR = (
     "./data/sam3d_body_outputs"  # Directory to store SAM3D body output
 )
 _OUTPUT_DIR = "./tmp_results"  # Directory to store conversion results
+
+# Default SMPLX model path (for FBX input)
+_DEFAULT_SMPLX_MODEL = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
+    "assets", "SMPLX_NEUTRAL.npz"
+)
+
+# SMPL-H joint names (as used in wooden model FBX)
+SMPLH_JOINT_NAMES = [
+    "Pelvis", "L_Hip", "R_Hip", "Spine1", "L_Knee", "R_Knee", "Spine2",
+    "L_Ankle", "R_Ankle", "Spine3", "L_Foot", "R_Foot", "Neck",
+    "L_Collar", "R_Collar", "Head", "L_Shoulder", "R_Shoulder",
+    "L_Elbow", "R_Elbow", "L_Wrist", "R_Wrist",
+    # Left hand
+    "L_Index1", "L_Index2", "L_Index3", "L_Middle1", "L_Middle2", "L_Middle3",
+    "L_Pinky1", "L_Pinky2", "L_Pinky3", "L_Ring1", "L_Ring2", "L_Ring3",
+    "L_Thumb1", "L_Thumb2", "L_Thumb3",
+    # Right hand
+    "R_Index1", "R_Index2", "R_Index3", "R_Middle1", "R_Middle2", "R_Middle3",
+    "R_Pinky1", "R_Pinky2", "R_Pinky3", "R_Ring1", "R_Ring2", "R_Ring3",
+    "R_Thumb1", "R_Thumb2", "R_Thumb3",
+]
+
+
+def euler_to_axis_angle(euler_angles: np.ndarray) -> np.ndarray:
+    """
+    Convert Euler angles (degrees, XYZ order) to axis-angle representation.
+
+    Args:
+        euler_angles: (N, 3) or (N, J, 3) euler angles in degrees
+
+    Returns:
+        axis_angle: same shape, in radians
+    """
+    original_shape = euler_angles.shape
+    euler_flat = euler_angles.reshape(-1, 3)
+    r = Rotation.from_euler('xyz', euler_flat, degrees=True)
+    axis_angle = r.as_rotvec()
+    return axis_angle.reshape(original_shape)
+
+
+# FBX SDK helpers
+try:
+    import fbx
+    FBX_AVAILABLE = True
+except ImportError:
+    FBX_AVAILABLE = False
+
+
+def _loadFbxScene(fbxManager, filepath):
+    """Load an FBX file into a scene."""
+    importer = fbx.FbxImporter.Create(fbxManager, "")
+    if not importer.Initialize(filepath, -1, fbxManager.GetIOSettings()):
+        raise Exception(
+            f"Failed to initialize FBX importer for: {filepath}\n"
+            f"Error: {importer.GetStatus().GetErrorString()}"
+        )
+    fbxScene = fbx.FbxScene.Create(fbxManager, "")
+    importer.Import(fbxScene)
+    importer.Destroy()
+    return fbxScene
+
+
+def _collectAllNodes(node, nodes_dict=None):
+    """Recursively collect all nodes in the scene hierarchy."""
+    if nodes_dict is None:
+        nodes_dict = {}
+    nodes_dict[node.GetName()] = node
+    for i in range(node.GetChildCount()):
+        _collectAllNodes(node.GetChild(i), nodes_dict)
+    return nodes_dict
+
+
+def _getAnimCurveKeyframes(curve, time_start, time_end, frame_count) -> np.ndarray:
+    """Extract keyframe values from an animation curve."""
+    values = np.zeros(frame_count)
+    if curve is None:
+        return values
+
+    time = fbx.FbxTime()
+    for i in range(frame_count):
+        t = time_start + (time_end - time_start) * i / max(frame_count - 1, 1)
+        time.SetSecondDouble(t)
+        result = curve.Evaluate(time)
+        if isinstance(result, (tuple, list)):
+            values[i] = float(result[0])
+        else:
+            values[i] = float(result)
+
+    return values
+
+
+def extract_smplx_params_from_fbx(
+    fbx_path: str,
+    fps: float = 30.0,
+    device: torch.device = None,
+) -> dict:
+    """
+    Extract SMPL-H animation from FBX and convert to SMPLX parameters.
+
+    Args:
+        fbx_path: Path to the FBX file
+        fps: Frame rate for sampling
+        device: PyTorch device
+
+    Returns:
+        dict: SMPLX parameters (global_orient, body_pose, left_hand_pose, etc.)
+    """
+    if not FBX_AVAILABLE:
+        raise ImportError("FBX SDK is required to extract animation from FBX files")
+
+    if device is None:
+        device = torch.device("cpu")
+
+    fbxManager = fbx.FbxManager.Create()
+    ios = fbx.FbxIOSettings.Create(fbxManager, fbx.IOSROOT)
+    fbxManager.SetIOSettings(ios)
+
+    try:
+        fbxScene = _loadFbxScene(fbxManager, fbx_path)
+        rootNode = fbxScene.GetRootNode()
+        all_nodes = _collectAllNodes(rootNode)
+
+        print(f"[FBX] Found {len(all_nodes)} nodes in source")
+
+        # Get animation info
+        anim_stack_count = fbxScene.GetSrcObjectCount(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId)
+        )
+        if anim_stack_count == 0:
+            raise ValueError("No animation stacks found in FBX file")
+
+        animStack = fbxScene.GetSrcObject(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId), 0
+        )
+        animLayer = animStack.GetMember(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId), 0
+        )
+
+        timeSpan = animStack.GetLocalTimeSpan()
+        time_start = timeSpan.GetStart().GetSecondDouble()
+        time_end = timeSpan.GetStop().GetSecondDouble()
+        duration = time_end - time_start
+        frame_count = max(1, int(duration * fps) + 1)
+
+        print(f"[FBX] Animation: {duration:.2f}s, {frame_count} frames at {fps} fps")
+
+        # Extract rotations for each joint
+        all_rotations = {}
+        root_translations = None
+
+        for joint_name in SMPLH_JOINT_NAMES:
+            if joint_name not in all_nodes:
+                continue
+
+            node = all_nodes[joint_name]
+            rotations = np.zeros((frame_count, 3))
+            translations = np.zeros((frame_count, 3))
+
+            # Get rotation curves
+            for i, channel in enumerate(["X", "Y", "Z"]):
+                curve = node.LclRotation.GetCurve(animLayer, channel)
+                if curve:
+                    rotations[:, i] = _getAnimCurveKeyframes(
+                        curve, time_start, time_end, frame_count
+                    )
+
+            # Get translation for root
+            if joint_name == "Pelvis":
+                for i, channel in enumerate(["X", "Y", "Z"]):
+                    curve = node.LclTranslation.GetCurve(animLayer, channel)
+                    if curve:
+                        translations[:, i] = _getAnimCurveKeyframes(
+                            curve, time_start, time_end, frame_count
+                        )
+                # Convert from cm to meters and make relative to first frame
+                root_translations = (translations - translations[0]) / 100.0
+
+            all_rotations[joint_name] = rotations
+
+        # Convert euler angles to axis-angle for SMPLX
+        body_pose = np.zeros((frame_count, 63))  # 21 body joints
+        left_hand_pose = np.zeros((frame_count, 45))  # 15 left hand joints
+        right_hand_pose = np.zeros((frame_count, 45))  # 15 right hand joints
+        global_orient = np.zeros((frame_count, 3))
+
+        # Body joints mapping (indices 1-21 in SMPL-H, excluding Pelvis at 0)
+        body_joint_names = SMPLH_JOINT_NAMES[1:22]  # L_Hip to R_Wrist
+        for i, joint_name in enumerate(body_joint_names):
+            if joint_name in all_rotations:
+                euler = all_rotations[joint_name]
+                axis_angle = euler_to_axis_angle(euler)
+                body_pose[:, i*3:(i+1)*3] = axis_angle
+
+        # Global orientation (Pelvis)
+        if "Pelvis" in all_rotations:
+            global_orient = euler_to_axis_angle(all_rotations["Pelvis"])
+
+        # Left hand joints (indices 22-36)
+        left_hand_names = SMPLH_JOINT_NAMES[22:37]
+        for i, joint_name in enumerate(left_hand_names):
+            if joint_name in all_rotations:
+                euler = all_rotations[joint_name]
+                axis_angle = euler_to_axis_angle(euler)
+                left_hand_pose[:, i*3:(i+1)*3] = axis_angle
+
+        # Right hand joints (indices 37-51)
+        right_hand_names = SMPLH_JOINT_NAMES[37:52]
+        for i, joint_name in enumerate(right_hand_names):
+            if joint_name in all_rotations:
+                euler = all_rotations[joint_name]
+                axis_angle = euler_to_axis_angle(euler)
+                right_hand_pose[:, i*3:(i+1)*3] = axis_angle
+
+        # Create SMPLX parameters dict
+        smplx_params = {
+            "global_orient": torch.from_numpy(global_orient).float().to(device),
+            "body_pose": torch.from_numpy(body_pose).float().to(device),
+            "left_hand_pose": torch.from_numpy(left_hand_pose).float().to(device),
+            "right_hand_pose": torch.from_numpy(right_hand_pose).float().to(device),
+            "betas": torch.zeros(frame_count, 10).float().to(device),
+            "expression": torch.zeros(frame_count, 10).float().to(device),
+        }
+
+        if root_translations is not None:
+            smplx_params["transl"] = torch.from_numpy(root_translations).float().to(device)
+
+        return smplx_params
+
+    finally:
+        fbxManager.Destroy()
 
 
 class DEMO:
@@ -48,8 +284,22 @@ class DEMO:
         output_dir: str,
         smpl_model_file: str | None,
         smplx_model_file: str | None,
+        smplx_model_for_fbx: str | None = None,
     ):
-        if smpl_model_file is not None:
+        """
+        Run conversion examples.
+
+        Args:
+            input_smplx_pose_file: Path to .npy file with SMPLX poses (used when smplx_model_file is .npz/.pkl)
+            output_dir: Output directory
+            smpl_model_file: Path to SMPL model file
+            smplx_model_file: Path to SMPLX model file (.npz, .pkl) OR animated FBX file
+            smplx_model_for_fbx: Path to SMPLX model file when smplx_model_file is an FBX
+        """
+        # Check if smplx_model_file is an FBX file
+        is_fbx_input = smplx_model_file is not None and smplx_model_file.lower().endswith('.fbx')
+
+        if smpl_model_file is not None and not is_fbx_input:
             # Unfortunately, SMPL model .pkl file may come with Chumpy, which is not compatible with
             # latest Python versions. Although the latest official SMPL model in .npz format is chumpy
             # free, the default smplx package does not support .npz file as SMPL model file.
@@ -76,14 +326,49 @@ class DEMO:
                     self.smpl_model = smplx.SMPL(
                         model_path=converted_smpl_model_file,
                     )
-        if smplx_model_file is not None:
+
+        if is_fbx_input:
+            # Handle FBX input - extract animation and use default SMPLX model
+            print(f"\n[FBX Mode] Processing FBX file: {smplx_model_file}")
+
+            # Determine SMPLX model path
+            actual_smplx_model = smplx_model_for_fbx or _DEFAULT_SMPLX_MODEL
+            if not os.path.exists(actual_smplx_model):
+                raise FileNotFoundError(
+                    f"SMPLX model file not found: {actual_smplx_model}\n"
+                    "For FBX input, you need to provide an SMPLX model file using --smplx-model argument,\n"
+                    "or place SMPLX_NEUTRAL.npz in the assets directory."
+                )
+
+            print(f"[FBX Mode] Using SMPLX model: {actual_smplx_model}")
+
+            # Load SMPLX model
+            self.smplx_model = smplx.SMPLX(
+                model_path=actual_smplx_model,
+                gender="neutral",
+                use_pca=False,
+                flat_hand_mean=True,
+            ).to(self._device)
+
+            # Extract parameters from FBX
+            smplx_paras = extract_smplx_params_from_fbx(
+                smplx_model_file,
+                fps=30.0,
+                device=self._device,
+            )
+            smpl_paras = None
+
+        elif smplx_model_file is not None:
             self.smplx_model = smplx.SMPLX(
                 model_path=smplx_model_file,
                 gender="neutral",
                 use_pca=False,
                 flat_hand_mean=True,
             ).to(self._device)
-        smpl_paras, smplx_paras = self._get_parameter_data(input_smplx_pose_file)
+            smpl_paras, smplx_paras = self._get_parameter_data(input_smplx_pose_file)
+        else:
+            smpl_paras, smplx_paras = self._get_parameter_data(input_smplx_pose_file)
+
         os.makedirs(output_dir, exist_ok=True)
 
         # Example 1: Convert the SMPL parameters to MHR with PyMomentum and multiple identities
@@ -343,6 +628,17 @@ def _parse_arguments():
     parser = argparse.ArgumentParser(
         description="Convert SMPL(X) parameters/meshes into MHR format",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Using SMPLX model file (.npz or .pkl):
+  python example.py --smplx /path/to/SMPLX_NEUTRAL.npz -o ./output
+
+  # Using animated FBX file (requires SMPLX model for conversion):
+  python example.py --smplx /path/to/animated.fbx -o ./output
+
+  # Using animated FBX file with explicit SMPLX model:
+  python example.py --smplx /path/to/animated.fbx --smplx-model /path/to/SMPLX_NEUTRAL.npz -o ./output
+""",
     )
 
     parser.add_argument(
@@ -358,7 +654,15 @@ def _parse_arguments():
         type=str,
         required=False,
         default="./data/SMPLX_NEUTRAL.npz",
-        help="Path to the SMPL-X model file. If not specified, SMPL-X related conversion will be skipped.",
+        help="Path to the SMPL-X model file (.npz, .pkl) OR animated FBX file with SMPLH skeleton.",
+    )
+
+    parser.add_argument(
+        "--smplx-model",
+        type=str,
+        required=False,
+        default=None,
+        help="Path to SMPLX model file when --smplx is an FBX file. If not provided, uses default from assets.",
     )
 
     parser.add_argument(
@@ -385,4 +689,10 @@ def _parse_arguments():
 if __name__ == "__main__":
     args = _parse_arguments()
     demo = DEMO()
-    demo.run_examples(args.input, args.output, args.smpl, args.smplx)
+    demo.run_examples(
+        args.input,
+        args.output,
+        args.smpl,
+        args.smplx,
+        smplx_model_for_fbx=args.smplx_model,
+    )
