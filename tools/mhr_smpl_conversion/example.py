@@ -65,6 +65,9 @@ SMPLH_JOINT_NAMES = [
 # The wooden FBX rest pose is near T-pose, but SMPLX rest pose is A-pose.
 # These corrections convert wooden T-pose (zero rotation) to SMPLX T-pose.
 # Calibrated to make arms horizontal (within 0.5 degrees).
+# NOTE: Only shoulder corrections are applied. The wooden FBX animation may have
+# different arm positions than expected - this is intentional as the animation
+# data should be preserved as-is.
 SMPLX_TPOSE_CORRECTION = {
     "L_Shoulder": np.array([0.0, 0.0, 0.268781]),   # 15.40° Z rotation
     "R_Shoulder": np.array([0.0, 0.0, -0.141372]), # -8.10° Z rotation
@@ -293,8 +296,9 @@ def extract_smplx_params_from_fbx(
 
                 # Apply T-pose correction for shoulder joints
                 # This converts from wooden FBX rest pose (near T-pose) to SMPLX rest pose (A-pose)
-                # Only apply when using A-pose SMPLX model
-                if apply_tpose_correction and joint_name in SMPLX_TPOSE_CORRECTION:
+                # Only apply when using A-pose SMPLX model AND when there's no animation
+                # For animated FBX, we preserve the original rotations to maintain the animation
+                if apply_tpose_correction and not has_animation and joint_name in SMPLX_TPOSE_CORRECTION:
                     correction = SMPLX_TPOSE_CORRECTION[joint_name]
                     for f in range(frame_count):
                         axis_angle[f] = _compose_axis_angle(axis_angle[f], correction)
