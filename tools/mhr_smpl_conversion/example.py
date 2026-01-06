@@ -61,6 +61,22 @@ SMPLH_JOINT_NAMES = [
     "R_Thumb1", "R_Thumb2", "R_Thumb3",
 ]
 
+# T-pose correction for SMPLX model when using wooden FBX input
+# The wooden FBX rest pose is near T-pose, but SMPLX rest pose is A-pose.
+# These corrections convert wooden T-pose (zero rotation) to SMPLX T-pose.
+# Calibrated to make arms horizontal (within 0.5 degrees).
+SMPLX_TPOSE_CORRECTION = {
+    "L_Shoulder": np.array([0.0, 0.0, 0.268781]),   # 15.40° Z rotation
+    "R_Shoulder": np.array([0.0, 0.0, -0.141372]), # -8.10° Z rotation
+}
+
+
+def _compose_axis_angle(rot1: np.ndarray, rot2: np.ndarray) -> np.ndarray:
+    """Compose two axis-angle rotations: result = rot2 * rot1."""
+    r1 = Rotation.from_rotvec(rot1)
+    r2 = Rotation.from_rotvec(rot2)
+    return (r2 * r1).as_rotvec()
+
 
 def euler_to_axis_angle(euler_angles: np.ndarray) -> np.ndarray:
     """
@@ -134,14 +150,20 @@ def extract_smplx_params_from_fbx(
     fbx_path: str,
     fps: float = 30.0,
     device: torch.device = None,
+    apply_tpose_correction: bool = True,
 ) -> dict:
     """
     Extract SMPL-H animation from FBX and convert to SMPLX parameters.
+
+    If the FBX has no animation, extracts the static pose as a single frame.
 
     Args:
         fbx_path: Path to the FBX file
         fps: Frame rate for sampling
         device: PyTorch device
+        apply_tpose_correction: Whether to apply T-pose correction for shoulder joints.
+            Set to True when using A-pose SMPLX model (like SMPLX_NEUTRAL.npz).
+            Set to False when using T-pose SMPLX model (like SMPLX_NEUTRAL_TPOSE.npz).
 
     Returns:
         dict: SMPLX parameters (global_orient, body_pose, left_hand_pose, etc.)
@@ -167,23 +189,50 @@ def extract_smplx_params_from_fbx(
         anim_stack_count = fbxScene.GetSrcObjectCount(
             fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId)
         )
-        if anim_stack_count == 0:
-            raise ValueError("No animation stacks found in FBX file")
 
-        animStack = fbxScene.GetSrcObject(
-            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId), 0
-        )
-        animLayer = animStack.GetMember(
-            fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId), 0
-        )
+        has_animation = False
+        animLayer = None
+        frame_count = 1
+        time_start = 0.0
+        time_end = 0.0
 
-        timeSpan = animStack.GetLocalTimeSpan()
-        time_start = timeSpan.GetStart().GetSecondDouble()
-        time_end = timeSpan.GetStop().GetSecondDouble()
-        duration = time_end - time_start
-        frame_count = max(1, int(duration * fps) + 1)
+        if anim_stack_count > 0:
+            animStack = fbxScene.GetSrcObject(
+                fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId), 0
+            )
+            anim_layer_count = animStack.GetMemberCount(
+                fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId)
+            )
+            if anim_layer_count > 0:
+                animLayer = animStack.GetMember(
+                    fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId), 0
+                )
 
-        print(f"[FBX] Animation: {duration:.2f}s, {frame_count} frames at {fps} fps")
+            timeSpan = animStack.GetLocalTimeSpan()
+            time_start = timeSpan.GetStart().GetSecondDouble()
+            time_end = timeSpan.GetStop().GetSecondDouble()
+            duration = time_end - time_start
+
+            # Check if there's actual animation data by looking for curves
+            if animLayer is not None and duration > 0:
+                for joint_name in SMPLH_JOINT_NAMES:
+                    if joint_name in all_nodes:
+                        node = all_nodes[joint_name]
+                        for channel in ["X", "Y", "Z"]:
+                            curve = node.LclRotation.GetCurve(animLayer, channel)
+                            if curve and curve.KeyGetCount() > 0:
+                                has_animation = True
+                                break
+                    if has_animation:
+                        break
+
+            if has_animation:
+                frame_count = max(1, int(duration * fps) + 1)
+                print(f"[FBX] Animation: {duration:.2f}s, {frame_count} frames at {fps} fps")
+            else:
+                print(f"[FBX] No animation data found, extracting static pose (1 frame)")
+        else:
+            print(f"[FBX] No animation stacks found, extracting static pose (1 frame)")
 
         # Extract rotations for each joint
         all_rotations = {}
@@ -197,24 +246,35 @@ def extract_smplx_params_from_fbx(
             rotations = np.zeros((frame_count, 3))
             translations = np.zeros((frame_count, 3))
 
-            # Get rotation curves
-            for i, channel in enumerate(["X", "Y", "Z"]):
-                curve = node.LclRotation.GetCurve(animLayer, channel)
-                if curve:
-                    rotations[:, i] = _getAnimCurveKeyframes(
-                        curve, time_start, time_end, frame_count
-                    )
-
-            # Get translation for root
-            if joint_name == "Pelvis":
+            if has_animation and animLayer is not None:
+                # Get rotation curves from animation
                 for i, channel in enumerate(["X", "Y", "Z"]):
-                    curve = node.LclTranslation.GetCurve(animLayer, channel)
+                    curve = node.LclRotation.GetCurve(animLayer, channel)
                     if curve:
-                        translations[:, i] = _getAnimCurveKeyframes(
+                        rotations[:, i] = _getAnimCurveKeyframes(
                             curve, time_start, time_end, frame_count
                         )
-                # Convert from cm to meters and make relative to first frame
-                root_translations = (translations - translations[0]) / 100.0
+
+                # Get translation for root
+                if joint_name == "Pelvis":
+                    for i, channel in enumerate(["X", "Y", "Z"]):
+                        curve = node.LclTranslation.GetCurve(animLayer, channel)
+                        if curve:
+                            translations[:, i] = _getAnimCurveKeyframes(
+                                curve, time_start, time_end, frame_count
+                            )
+                    # Convert from cm to meters and make relative to first frame
+                    root_translations = (translations - translations[0]) / 100.0
+            else:
+                # Extract static pose from LclRotation property
+                rot = node.LclRotation.Get()
+                rotations[0] = [rot[0], rot[1], rot[2]]
+
+                if joint_name == "Pelvis":
+                    trans = node.LclTranslation.Get()
+                    translations[0] = [trans[0], trans[1], trans[2]]
+                    # For static pose, no translation offset
+                    root_translations = np.zeros((frame_count, 3))
 
             all_rotations[joint_name] = rotations
 
@@ -230,6 +290,15 @@ def extract_smplx_params_from_fbx(
             if joint_name in all_rotations:
                 euler = all_rotations[joint_name]
                 axis_angle = euler_to_axis_angle(euler)
+
+                # Apply T-pose correction for shoulder joints
+                # This converts from wooden FBX rest pose (near T-pose) to SMPLX rest pose (A-pose)
+                # Only apply when using A-pose SMPLX model
+                if apply_tpose_correction and joint_name in SMPLX_TPOSE_CORRECTION:
+                    correction = SMPLX_TPOSE_CORRECTION[joint_name]
+                    for f in range(frame_count):
+                        axis_angle[f] = _compose_axis_angle(axis_angle[f], correction)
+
                 body_pose[:, i*3:(i+1)*3] = axis_angle
 
         # Global orientation (Pelvis)
@@ -342,6 +411,16 @@ class DEMO:
 
             print(f"[FBX Mode] Using SMPLX model: {actual_smplx_model}")
 
+            # Detect if we're using a T-pose model (by checking filename)
+            # T-pose models have "TPOSE" in the filename and don't need shoulder correction
+            is_tpose_model = "TPOSE" in os.path.basename(actual_smplx_model).upper()
+            apply_correction = not is_tpose_model
+
+            if is_tpose_model:
+                print("[FBX Mode] T-pose model detected, skipping shoulder correction")
+            else:
+                print("[FBX Mode] A-pose model detected, applying shoulder correction")
+
             # Load SMPLX model
             self.smplx_model = smplx.SMPLX(
                 model_path=actual_smplx_model,
@@ -355,6 +434,7 @@ class DEMO:
                 smplx_model_file,
                 fps=30.0,
                 device=self._device,
+                apply_tpose_correction=apply_correction,
             )
             smpl_paras = None
 

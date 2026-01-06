@@ -36,3 +36,6 @@ pixi.lock
 assets/
 assets.zip
 __MACOSX/
+# pixi environments
+.pixi/*
+!.pixi/config.toml
