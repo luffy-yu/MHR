@@ -205,6 +205,109 @@ def compute_rotation_deltas_from_frame0(rotations_euler: dict, skip_joints: set 
     return deltas
 
 
+# Define the joint hierarchy for arms (shoulder -> elbow -> wrist -> fingers)
+ARM_HIERARCHY = {
+    "L_Shoulder": ["L_Elbow", "L_Wrist",
+                   "L_Index1", "L_Index2", "L_Index3",
+                   "L_Middle1", "L_Middle2", "L_Middle3",
+                   "L_Pinky1", "L_Pinky2", "L_Pinky3",
+                   "L_Ring1", "L_Ring2", "L_Ring3",
+                   "L_Thumb1", "L_Thumb2", "L_Thumb3"],
+    "R_Shoulder": ["R_Elbow", "R_Wrist",
+                   "R_Index1", "R_Index2", "R_Index3",
+                   "R_Middle1", "R_Middle2", "R_Middle3",
+                   "R_Pinky1", "R_Pinky2", "R_Pinky3",
+                   "R_Ring1", "R_Ring2", "R_Ring3",
+                   "R_Thumb1", "R_Thumb2", "R_Thumb3"],
+}
+
+
+def preprocess_shoulder_y_rotation(rotations_euler: dict) -> dict:
+    """
+    First pass: Pre-process shoulder Y rotations by baking them into children.
+
+    This fixes the "triangular neck" issue caused by shoulder Y rotation.
+    The approach:
+    1. Extract the Y component of shoulder rotation
+    2. Zero out the shoulder Y rotation (keep only X, Z)
+    3. Propagate the Y rotation to all descendant joints (elbow, wrist, fingers)
+
+    This maintains the visual appearance of the arm while removing the problematic
+    shoulder Y rotation that causes the neck distortion.
+
+    Args:
+        rotations_euler: dict of joint_name -> (N, 3) euler angles in degrees
+
+    Returns:
+        dict of joint_name -> (N, 3) euler angles with shoulder Y baked into children
+    """
+    result = {}
+
+    # Copy all rotations first
+    for joint_name, euler_angles in rotations_euler.items():
+        result[joint_name] = euler_angles.copy()
+
+    num_frames = next(iter(rotations_euler.values())).shape[0]
+
+    # Process each shoulder
+    for shoulder_name, children in ARM_HIERARCHY.items():
+        if shoulder_name not in rotations_euler:
+            continue
+
+        shoulder_euler = rotations_euler[shoulder_name]
+
+        print(f"\n[Shoulder Y Fix] Processing {shoulder_name}...")
+        print(f"  Original frame 0: {shoulder_euler[0]}")
+        print(f"  Original frame 50: {shoulder_euler[min(50, num_frames-1)]}")
+
+        # For each frame, extract Y rotation and propagate to children
+        new_shoulder_euler = np.zeros_like(shoulder_euler)
+
+        for f in range(num_frames):
+            # Decompose into XZ and Y components
+            # We want to isolate the Y rotation
+            euler_xyz = shoulder_euler[f]
+
+            # Extract Y rotation (rotation around Y axis only)
+            r_y_only = Rotation.from_euler('y', euler_xyz[1], degrees=True)
+
+            # Create XZ rotation (zeroing Y)
+            r_xz_only = Rotation.from_euler('xyz', [euler_xyz[0], 0.0, euler_xyz[2]], degrees=True)
+
+            # Store the XZ-only rotation for shoulder
+            new_shoulder_euler[f] = r_xz_only.as_euler('xyz', degrees=True)
+
+            # Propagate Y rotation to all children
+            for child_name in children:
+                if child_name not in result:
+                    continue
+
+                # Get child's current rotation
+                child_euler = result[child_name][f]
+                r_child = Rotation.from_euler('xyz', child_euler, degrees=True)
+
+                # Compose: r_y_only * r_child (apply Y rotation before child's local rotation)
+                # This is equivalent to rotating the child's local coordinate system
+                r_new_child = r_y_only * r_child
+
+                # Store the new child rotation
+                result[child_name][f] = r_new_child.as_euler('xyz', degrees=True)
+
+        # Update shoulder with XZ-only rotation
+        result[shoulder_name] = new_shoulder_euler
+
+        print(f"  New frame 0 (XZ only): {new_shoulder_euler[0]}")
+        print(f"  New frame 50 (XZ only): {new_shoulder_euler[min(50, num_frames-1)]}")
+
+        # Show propagated rotation for elbow
+        elbow_name = children[0]  # First child is elbow
+        if elbow_name in result:
+            print(f"  {elbow_name} original frame 0: {rotations_euler.get(elbow_name, np.zeros((1,3)))[0]}")
+            print(f"  {elbow_name} new frame 0: {result[elbow_name][0]}")
+
+    return result
+
+
 def insert_tpose_frame0(rotations_euler: dict, root_translations: np.ndarray = None) -> tuple:
     """
     Insert a T-pose frame at the beginning (all rotations = 0).
@@ -676,13 +779,21 @@ def extract_smplx_params_from_fbx_normalized(
     fbx_path: str,
     fps: float = 30.0,
     device: torch.device = None,
+    apply_shoulder_y_fix: bool = True,
 ) -> dict:
     """
     Extract SMPL-H animation from FBX and convert to SMPLX parameters,
     with rotations normalized relative to frame 0.
 
-    This fixes the "triangle effect" by treating frame 0 as the reference pose
-    and computing all rotations as deltas from frame 0.
+    This fixes the "triangle effect" by:
+    1. First pass: Pre-processing shoulder Y rotations by baking them into children
+    2. Second pass: Computing rotation deltas relative to frame 0 (T-pose)
+
+    Args:
+        fbx_path: Path to the animated FBX file
+        fps: Frame rate for sampling
+        device: PyTorch device
+        apply_shoulder_y_fix: Whether to apply the two-pass shoulder Y fix
     """
     if not FBX_AVAILABLE:
         raise ImportError("FBX SDK is required")
@@ -696,9 +807,18 @@ def extract_smplx_params_from_fbx_normalized(
     root_translations = animation_data["root_translations"]
     frame_count = animation_data["frame_count"]
 
+    # ============================================================
+    # FIRST PASS: Pre-process shoulder Y rotations
+    # This fixes the "triangular neck" issue by baking shoulder Y
+    # rotation into the arm children joints
+    # ============================================================
+    if apply_shoulder_y_fix:
+        print(f"\n[PASS 1] Pre-processing shoulder Y rotations...")
+        all_rotations = preprocess_shoulder_y_rotation(all_rotations)
+
     # Insert T-pose at frame 0 so normalization works correctly
     # (The original frame 0 may not be a T-pose)
-    print(f"[Normalize] Inserting T-pose at frame 0...")
+    print(f"\n[PASS 2] Inserting T-pose at frame 0...")
     all_rotations_with_tpose, root_translations_with_tpose, _ = insert_tpose_frame0(
         all_rotations, root_translations
     )
@@ -707,7 +827,7 @@ def extract_smplx_params_from_fbx_normalized(
     frame_count = next(iter(all_rotations_with_tpose.values())).shape[0]
     root_translations = root_translations_with_tpose
 
-    print(f"[Normalize] Computing rotation deltas relative to frame 0 (T-pose)...")
+    print(f"[PASS 2] Computing rotation deltas relative to frame 0 (T-pose)...")
 
     # Now normalization will work correctly since frame 0 is T-pose
     normalized_rotations = compute_rotation_deltas_from_frame0(all_rotations_with_tpose)
@@ -1370,6 +1490,13 @@ Examples:
         help="Frame rate for the animation (default: 30).",
     )
 
+    parser.add_argument(
+        "--no-shoulder-y-fix",
+        action="store_true",
+        default=False,
+        help="Disable the two-pass shoulder Y rotation fix (for debugging).",
+    )
+
     args = parser.parse_args()
 
     # Validate inputs
@@ -1407,11 +1534,18 @@ Examples:
     ).to(device)
 
     # Step 2: Extract NORMALIZED parameters from FBX
-    print("\n[Step 2] Extracting and normalizing animation from FBX...")
+    # Apply shoulder Y fix unless disabled
+    apply_shoulder_fix = not args.no_shoulder_y_fix
+    if apply_shoulder_fix:
+        print("\n[Step 2] Extracting animation with two-pass shoulder Y fix...")
+    else:
+        print("\n[Step 2] Extracting animation (shoulder Y fix DISABLED)...")
+
     smplx_paras = extract_smplx_params_from_fbx_normalized(
         args.smplx,
         fps=args.fps,
         device=device,
+        apply_shoulder_y_fix=apply_shoulder_fix,
     )
 
     # Step 3: Extract root translations
