@@ -150,6 +150,31 @@ MHR_TO_HIGH_FIDELITY_MAPPING = {
     "r_eye": "RightEye",
 }
 
+# MHR arm hierarchy: clavicle joints and their children (descendants)
+# When we zero out clavicle Y rotation, we need to propagate that rotation to all descendants
+MHR_ARM_HIERARCHY = {
+    "l_clavicle": [
+        "l_uparm", "l_lowarm", "l_wrist_twist", "l_wrist",
+        "l_pinky0", "l_pinky1", "l_pinky2", "l_pinky3",
+        "l_ring1", "l_ring2", "l_ring3",
+        "l_middle1", "l_middle2", "l_middle3",
+        "l_index1", "l_index2", "l_index3",
+        "l_thumb0", "l_thumb1", "l_thumb2", "l_thumb3",
+        "l_lowarm_twist1_proc", "l_lowarm_twist2_proc", "l_lowarm_twist3_proc", "l_lowarm_twist4_proc",
+        "l_uparm_twist0_proc", "l_uparm_twist1_proc", "l_uparm_twist2_proc", "l_uparm_twist3_proc", "l_uparm_twist4_proc",
+    ],
+    "r_clavicle": [
+        "r_uparm", "r_lowarm", "r_wrist_twist", "r_wrist",
+        "r_pinky0", "r_pinky1", "r_pinky2", "r_pinky3",
+        "r_ring1", "r_ring2", "r_ring3",
+        "r_middle1", "r_middle2", "r_middle3",
+        "r_index1", "r_index2", "r_index3",
+        "r_thumb0", "r_thumb1", "r_thumb2", "r_thumb3",
+        "r_lowarm_twist1_proc", "r_lowarm_twist2_proc", "r_lowarm_twist3_proc", "r_lowarm_twist4_proc",
+        "r_uparm_twist0_proc", "r_uparm_twist1_proc", "r_uparm_twist2_proc", "r_uparm_twist3_proc", "r_uparm_twist4_proc",
+    ],
+}
+
 
 def _get_joint_mapping(template_nodes: dict, mhr_joint_names: list) -> dict:
     """
@@ -742,6 +767,37 @@ def export_mhr_to_fbx_template(
         time_end.SetSecondDouble((num_frames - 1) * frameDuration)
         anim_stack.SetLocalTimeSpan(fbx.FbxTimeSpan(time_start, time_end))
 
+        # Joints that should have their Y rotation zeroed to prevent neck distortion
+        # The MHR clavicle joints have significant Y pre-rotation (~-57°) which causes
+        # the "triangular neck" effect when animated. By zeroing the Y component of
+        # their rotation deltas, we preserve the arm motion while fixing the neck.
+        CLAVICLE_JOINTS = {"l_clavicle", "r_clavicle"}
+
+        # Pre-compute clavicle Y rotations and propagate to children
+        # We need to do this before processing joints so children have the propagated Y rotation
+        clavicle_y_rotations = {}  # {clavicle_name: array of Y-only Rotation objects per frame}
+
+        # Build a mapping of joint name to index for fast lookup
+        joint_name_to_idx = {name: idx for idx, name in enumerate(joint_names)}
+
+        # First pass: Extract Y rotations from clavicle joints
+        for clavicle_name in CLAVICLE_JOINTS:
+            if clavicle_name not in joint_name_to_idx:
+                continue
+            clavicle_idx = joint_name_to_idx[clavicle_name]
+            clavicle_deltas = rotation_delta_quats[:, clavicle_idx].copy()
+
+            # Extract Y-only rotation for each frame
+            y_rotations = []
+            for f in range(num_frames):
+                r_delta = Rotation.from_quat(clavicle_deltas[f])
+                euler = r_delta.as_euler('xyz', degrees=True)
+                # Create Y-only rotation
+                r_y_only = Rotation.from_euler('y', euler[1], degrees=True)
+                y_rotations.append(r_y_only)
+            clavicle_y_rotations[clavicle_name] = y_rotations
+            print(f"[FBX Export] Extracted Y rotation from '{clavicle_name}' for propagation to children")
+
         # Apply animation to each joint using the mapping
         animated_joints = 0
         root_motion_applied = False
@@ -754,8 +810,36 @@ def export_mhr_to_fbx_template(
             target_node_name = joint_mapping[joint_idx]
             node = all_nodes[target_node_name]
 
-            # Get rotation deltas for this joint
-            joint_rotation_deltas = rotation_delta_quats[:, joint_idx]
+            # Get rotation deltas for this joint (make a copy so we don't modify the original)
+            joint_rotation_deltas = rotation_delta_quats[:, joint_idx].copy()
+
+            # FIX: Zero out Y component of rotation deltas for clavicle joints
+            # This prevents the "triangular neck" effect caused by clavicle Y rotation
+            if joint_name in CLAVICLE_JOINTS:
+                # Convert quaternion deltas to euler, zero Y, convert back
+                for f in range(num_frames):
+                    r_delta = Rotation.from_quat(joint_rotation_deltas[f])
+                    euler = r_delta.as_euler('xyz', degrees=True)
+                    # Zero out Y component
+                    euler[1] = 0.0
+                    r_fixed = Rotation.from_euler('xyz', euler, degrees=True)
+                    joint_rotation_deltas[f] = r_fixed.as_quat()
+                print(f"[FBX Export] Applied clavicle Y-fix to '{joint_name}' -> '{target_node_name}'")
+
+            # FIX: Propagate clavicle Y rotation to the FIRST child only (uparm)
+            # The uparm needs the Y rotation to maintain the correct arm orientation.
+            # Other descendants (lowarm, wrist, fingers) don't need adjustment since
+            # they are in uparm's coordinate system which now has the Y rotation.
+            FIRST_CHILDREN = {"l_uparm", "r_uparm"}
+            for clavicle_name, children in MHR_ARM_HIERARCHY.items():
+                if joint_name in FIRST_CHILDREN and joint_name in children and clavicle_name in clavicle_y_rotations:
+                    y_rotations = clavicle_y_rotations[clavicle_name]
+                    # Compose Y rotation with existing rotation delta: R_new = R_y * R_child
+                    for f in range(num_frames):
+                        r_child = Rotation.from_quat(joint_rotation_deltas[f])
+                        r_new = y_rotations[f] * r_child
+                        joint_rotation_deltas[f] = r_new.as_quat()
+                    print(f"[FBX Export] Propagated clavicle Y rotation to '{joint_name}' -> '{target_node_name}'")
 
             # Only transform rotation deltas for the root joint (Hips) when pre-rotations differ
             # Child joints inherit the coordinate system, so their deltas work correctly without transformation
