@@ -153,7 +153,7 @@ def extract_animation_from_fbx(
         fbxManager.Destroy()
 
 
-def compute_rotation_deltas_from_frame0(rotations_euler: dict) -> dict:
+def compute_rotation_deltas_from_frame0(rotations_euler: dict, skip_joints: set = None) -> dict:
     """
     Compute rotation deltas relative to frame 0.
 
@@ -162,14 +162,25 @@ def compute_rotation_deltas_from_frame0(rotations_euler: dict) -> dict:
 
     Args:
         rotations_euler: dict of joint_name -> (N, 3) euler angles in degrees
+        skip_joints: set of joint names to skip normalization (keep original rotations)
 
     Returns:
-        dict of joint_name -> (N, 3) delta euler angles in degrees
+        dict of joint_name -> (N, 3) delta euler angles in degrees (or original for skipped joints)
     """
+    if skip_joints is None:
+        skip_joints = set()
+
     deltas = {}
 
     for joint_name, euler_angles in rotations_euler.items():
         num_frames = euler_angles.shape[0]
+
+        # Skip normalization for certain joints - keep original rotations
+        if joint_name in skip_joints:
+            deltas[joint_name] = euler_angles.copy()
+            print(f"[Normalize] {joint_name}: SKIPPED (keeping original rotations)")
+            continue
+
         delta_euler = np.zeros_like(euler_angles)
 
         # Get frame 0 rotation
@@ -192,6 +203,174 @@ def compute_rotation_deltas_from_frame0(rotations_euler: dict) -> dict:
             print(f"[Normalize] {joint_name} frame 50 delta: {delta_euler[min(50, num_frames-1)]}")
 
     return deltas
+
+
+def insert_tpose_frame0(rotations_euler: dict, root_translations: np.ndarray = None) -> tuple:
+    """
+    Insert a T-pose frame at the beginning (all rotations = 0).
+
+    This allows standard normalization to work correctly when the original
+    frame 0 is not a T-pose.
+
+    Args:
+        rotations_euler: dict of joint_name -> (N, 3) euler angles in degrees
+        root_translations: (N, 3) root translations, or None
+
+    Returns:
+        (new_rotations, new_translations, original_frame0_rotations)
+        - new_rotations: dict with T-pose inserted at frame 0
+        - new_translations: translations with zero-motion at frame 0 (or None)
+        - original_frame0_rotations: dict of original frame 0 rotations (for reference)
+    """
+    original_frame0 = {}
+    new_rotations = {}
+
+    for joint_name, euler_angles in rotations_euler.items():
+        original_frame0[joint_name] = euler_angles[0].copy()
+
+        # Insert T-pose (identity rotation = all zeros) at frame 0
+        tpose_frame = np.zeros((1, 3))
+        new_rotations[joint_name] = np.vstack([tpose_frame, euler_angles])
+
+    # Handle translations
+    new_translations = None
+    if root_translations is not None:
+        # Insert zero translation at frame 0 (T-pose position)
+        zero_trans = np.zeros((1, 3))
+        new_translations = np.vstack([zero_trans, root_translations])
+
+    print(f"[T-pose Insert] Inserted T-pose at frame 0. Frame count: {next(iter(rotations_euler.values())).shape[0]} -> {next(iter(new_rotations.values())).shape[0]}")
+
+    return new_rotations, new_translations, original_frame0
+
+
+def remove_frame0_from_output(output_fbx_path: str, fps: float = 30.0) -> str:
+    """
+    Remove the first frame from an exported FBX file.
+
+    This is used to remove the inserted T-pose frame after processing.
+
+    Args:
+        output_fbx_path: Path to the FBX file
+        fps: Frame rate
+
+    Returns:
+        Path to the output file (same as input, modified in place)
+    """
+    if not FBX_AVAILABLE:
+        raise ImportError("FBX SDK is required")
+
+    print(f"\n[Remove Frame 0] Processing: {output_fbx_path}")
+
+    fbxManager = fbx.FbxManager.Create()
+    ios = fbx.FbxIOSettings.Create(fbxManager, fbx.IOSROOT)
+    fbxManager.SetIOSettings(ios)
+
+    try:
+        fbxScene = _loadFbxScene(fbxManager, output_fbx_path)
+        rootNode = fbxScene.GetRootNode()
+        all_nodes = _collectAllNodes(rootNode)
+
+        # Get animation info
+        anim_stack_count = fbxScene.GetSrcObjectCount(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId)
+        )
+        if anim_stack_count == 0:
+            print("[Remove Frame 0] Warning: No animation stacks found")
+            return output_fbx_path
+
+        animStack = fbxScene.GetSrcObject(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId), 0
+        )
+        animLayer = animStack.GetMember(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId), 0
+        )
+
+        timeSpan = animStack.GetLocalTimeSpan()
+        time_start = timeSpan.GetStart().GetSecondDouble()
+        time_end = timeSpan.GetStop().GetSecondDouble()
+        duration = time_end - time_start
+        frame_count = max(1, int(duration * fps) + 1)
+        frameDuration = 1.0 / fps
+
+        if frame_count <= 1:
+            print("[Remove Frame 0] Warning: Only 1 frame, nothing to remove")
+            return output_fbx_path
+
+        print(f"[Remove Frame 0] Original: {frame_count} frames, removing frame 0")
+
+        # For each animated node, shift all keyframes by 1 frame
+        for node_name, node in all_nodes.items():
+            # Handle rotation
+            for channel in ["X", "Y", "Z"]:
+                curve = node.LclRotation.GetCurve(animLayer, channel, False)
+                if curve and curve.KeyGetCount() > 1:
+                    # Get all keyframes starting from frame 1
+                    new_keys = []
+                    for i in range(1, curve.KeyGetCount()):
+                        old_time = curve.KeyGetTime(i)
+                        old_value = curve.KeyGetValue(i)
+                        # Shift time back by 1 frame
+                        new_time = fbx.FbxTime()
+                        new_time.SetSecondDouble(old_time.GetSecondDouble() - frameDuration)
+                        new_keys.append((new_time, old_value))
+
+                    # Clear and re-add keyframes
+                    curve.KeyModifyBegin()
+                    # Remove all existing keys
+                    while curve.KeyGetCount() > 0:
+                        curve.KeyRemove(0)
+                    # Add new keys
+                    for new_time, value in new_keys:
+                        key_index = curve.KeyAdd(new_time)[0]
+                        curve.KeySetValue(key_index, value)
+                    curve.KeyModifyEnd()
+
+            # Handle translation
+            for channel in ["X", "Y", "Z"]:
+                curve = node.LclTranslation.GetCurve(animLayer, channel, False)
+                if curve and curve.KeyGetCount() > 1:
+                    new_keys = []
+                    for i in range(1, curve.KeyGetCount()):
+                        old_time = curve.KeyGetTime(i)
+                        old_value = curve.KeyGetValue(i)
+                        new_time = fbx.FbxTime()
+                        new_time.SetSecondDouble(old_time.GetSecondDouble() - frameDuration)
+                        new_keys.append((new_time, old_value))
+
+                    curve.KeyModifyBegin()
+                    while curve.KeyGetCount() > 0:
+                        curve.KeyRemove(0)
+                    for new_time, value in new_keys:
+                        key_index = curve.KeyAdd(new_time)[0]
+                        curve.KeySetValue(key_index, value)
+                    curve.KeyModifyEnd()
+
+        # Update animation time span
+        new_time_end = fbx.FbxTime()
+        new_time_end.SetSecondDouble((frame_count - 2) * frameDuration)
+        new_time_start = fbx.FbxTime()
+        new_time_start.SetSecondDouble(0.0)
+        animStack.SetLocalTimeSpan(fbx.FbxTimeSpan(new_time_start, new_time_end))
+
+        print(f"[Remove Frame 0] New frame count: {frame_count - 1}")
+
+        # Save the FBX file
+        exporter = fbx.FbxExporter.Create(fbxManager, "")
+        ios_out = fbxManager.GetIOSettings()
+        ios_out.SetBoolProp(fbx.EXP_FBX_EMBEDDED, True)
+
+        if not exporter.Initialize(output_fbx_path, -1, ios_out):
+            raise Exception(f"Failed to initialize FBX exporter")
+
+        exporter.Export(fbxScene)
+        exporter.Destroy()
+
+        print(f"[Remove Frame 0] Saved to: {output_fbx_path}")
+        return output_fbx_path
+
+    finally:
+        fbxManager.Destroy()
 
 
 # SMPL-H to High Fidelity rig joint mapping
@@ -517,10 +696,21 @@ def extract_smplx_params_from_fbx_normalized(
     root_translations = animation_data["root_translations"]
     frame_count = animation_data["frame_count"]
 
-    print(f"[Normalize] Computing rotation deltas relative to frame 0...")
+    # Insert T-pose at frame 0 so normalization works correctly
+    # (The original frame 0 may not be a T-pose)
+    print(f"[Normalize] Inserting T-pose at frame 0...")
+    all_rotations_with_tpose, root_translations_with_tpose, _ = insert_tpose_frame0(
+        all_rotations, root_translations
+    )
 
-    # Compute deltas relative to frame 0 for each joint
-    normalized_rotations = compute_rotation_deltas_from_frame0(all_rotations)
+    # Update frame count and translations
+    frame_count = next(iter(all_rotations_with_tpose.values())).shape[0]
+    root_translations = root_translations_with_tpose
+
+    print(f"[Normalize] Computing rotation deltas relative to frame 0 (T-pose)...")
+
+    # Now normalization will work correctly since frame 0 is T-pose
+    normalized_rotations = compute_rotation_deltas_from_frame0(all_rotations_with_tpose)
 
     # Convert normalized euler angles to axis-angle for SMPLX
     body_pose = np.zeros((frame_count, 63))  # 21 body joints
@@ -1030,182 +1220,28 @@ def postprocess_fbx_with_denormalization(
 
         print(f"[Denormalization] Animation: {duration:.2f}s, {frame_count} frames at {fps} fps")
 
-        # Joints to SKIP during denormalization (keep normalized)
+        # Joints to SKIP during denormalization (keep as-is)
+        # - Spine joints: affect overall posture/height
+        # - Arm joints: were NOT normalized (skip_normalize_joints), so no denormalization needed
         SKIP_JOINTS = {
             # Skip spine joints that affect overall posture/height
             "Hips",
             "SpineLower",
             "SpineMiddle",
             "SpineUpper",
-        }
-
-        # Shoulder joints: apply partial denormalization (X and Z only, skip Y to prevent lowering)
-        PARTIAL_DENORM_JOINTS = {
+            # Skip arm joints - they were NOT normalized, so they already have correct rotations
             "LeftShoulder",
             "RightShoulder",
+            "LeftArmUpper",
+            "RightArmUpper",
+            "LeftArmLower",
+            "RightArmLower",
+            "LeftHandWrist",
+            "RightHandWrist",
         }
 
-        # Arm joints that need world-space denormalization
-        # These need special handling: compute target world rotation, then derive local rotation
-        ARM_JOINTS = {
-            "LeftArmUpper": "LeftShoulder",
-            "RightArmUpper": "RightShoulder",
-            "LeftArmLower": "LeftArmUpper",
-            "RightArmLower": "RightArmUpper",
-            "LeftHandWrist": "LeftArmLower",
-            "RightHandWrist": "RightArmLower",
-        }
-
-        # First pass: compute shoulder offsets and apply partial denormalization
-        shoulder_offsets = {}  # shoulder_name -> (x_offset, z_offset)
-        denormalized_shoulder_rotations = {}  # store actual shoulder rotations after partial denorm
-
-        for node_name in PARTIAL_DENORM_JOINTS:
-            if node_name not in all_nodes or node_name not in frame0_hf_rotations:
-                continue
-
-            node = all_nodes[node_name]
-            frame0_target = frame0_hf_rotations[node_name]
-
-            # Get current rotation animation
-            current_rotations = np.zeros((frame_count, 3))
-            for i, channel in enumerate(["X", "Y", "Z"]):
-                curve = node.LclRotation.GetCurve(animLayer, channel)
-                if curve:
-                    current_rotations[:, i] = _getAnimCurveKeyframes(
-                        curve, time_start, time_end, frame_count
-                    )
-
-            current_frame0 = current_rotations[0].copy()
-
-            # Compute X and Z offsets only (skip Y to prevent shoulder lowering)
-            offset_x = frame0_target[0] - current_frame0[0]
-            offset_z = frame0_target[2] - current_frame0[2]
-            shoulder_offsets[node_name] = (offset_x, offset_z)
-
-            # Apply partial offset
-            denormalized_rotations = current_rotations.copy()
-            denormalized_rotations[:, 0] += offset_x
-            denormalized_rotations[:, 2] += offset_z
-
-            # Store the denormalized frame 0 for arm calculations
-            denormalized_shoulder_rotations[node_name] = denormalized_rotations[0].copy()
-
-            _animateRotationKeyFrames(
-                animLayer=animLayer,
-                node=node,
-                euler_angles=denormalized_rotations,
-                frameDuration=frameDuration,
-            )
-
-            print(f"[Denormalization] {node_name} (partial): X_offset={offset_x:.2f}, Z_offset={offset_z:.2f}, Y_skipped")
-
-        # Second pass: handle arm joints using world-space approach
-        # For each arm joint, compute what local rotation achieves the target world rotation
-        # given the parent's new (denormalized) rotation
-        denormalized_arm_rotations = {}  # store for child arm joints
-
-        # Process arms in order from shoulder to wrist
-        arm_order = ["LeftArmUpper", "RightArmUpper", "LeftArmLower", "RightArmLower", "LeftHandWrist", "RightHandWrist"]
-
-        for arm_joint in arm_order:
-            if arm_joint not in ARM_JOINTS:
-                continue
-            if arm_joint not in all_nodes or arm_joint not in frame0_hf_rotations:
-                continue
-
-            parent_joint = ARM_JOINTS[arm_joint]
-            if parent_joint not in all_nodes or parent_joint not in frame0_hf_rotations:
-                continue
-
-            arm_node = all_nodes[arm_joint]
-            parent_node = all_nodes[parent_joint]
-
-            # Get frame 0 target rotations (from the reference HF conversion)
-            arm_target_f0 = frame0_hf_rotations[arm_joint]
-            parent_target_f0 = frame0_hf_rotations[parent_joint]
-
-            # Get current arm animation
-            current_arm_rotations = np.zeros((frame_count, 3))
-            for i, channel in enumerate(["X", "Y", "Z"]):
-                curve = arm_node.LclRotation.GetCurve(animLayer, channel)
-                if curve:
-                    current_arm_rotations[:, i] = _getAnimCurveKeyframes(
-                        curve, time_start, time_end, frame_count
-                    )
-
-            current_arm_f0 = current_arm_rotations[0].copy()
-
-            # Determine the actual parent rotation after denormalization
-            if parent_joint in denormalized_shoulder_rotations:
-                actual_parent_f0 = denormalized_shoulder_rotations[parent_joint]
-            elif parent_joint in denormalized_arm_rotations:
-                actual_parent_f0 = denormalized_arm_rotations[parent_joint]
-            else:
-                # Get current parent animation
-                current_parent_rotations = np.zeros((frame_count, 3))
-                for i, channel in enumerate(["X", "Y", "Z"]):
-                    curve = parent_node.LclRotation.GetCurve(animLayer, channel)
-                    if curve:
-                        current_parent_rotations[:, i] = _getAnimCurveKeyframes(
-                            curve, time_start, time_end, frame_count
-                        )
-                actual_parent_f0 = current_parent_rotations[0].copy()
-
-            # Compute what the arm's local rotation should be to preserve world rotation:
-            #
-            # In the target pose (frame0_hf_rotations):
-            #   arm_world_target = parent_target * arm_target
-            #
-            # After partial shoulder fix:
-            #   arm_world_new = actual_parent * arm_local_new
-            #
-            # We want arm_world_new = arm_world_target
-            # So: arm_local_new = inv(actual_parent) * parent_target * arm_target
-
-            r_parent_target = Rotation.from_euler('xyz', parent_target_f0, degrees=True)
-            r_arm_target = Rotation.from_euler('xyz', arm_target_f0, degrees=True)
-            r_actual_parent = Rotation.from_euler('xyz', actual_parent_f0, degrees=True)
-
-            # Target world rotation (what arm should look like in world space)
-            r_arm_world_target = r_parent_target * r_arm_target
-
-            # New local rotation to achieve same world rotation given modified parent
-            r_arm_local_new = r_actual_parent.inv() * r_arm_world_target
-
-            arm_local_new_euler = r_arm_local_new.as_euler('xyz', degrees=True)
-
-            # Store for child joints
-            denormalized_arm_rotations[arm_joint] = arm_local_new_euler
-
-            # Compute offset from current arm frame 0 to new target
-            r_current_arm_f0 = Rotation.from_euler('xyz', current_arm_f0, degrees=True)
-            r_offset = r_current_arm_f0.inv() * r_arm_local_new
-
-            offset_euler = r_offset.as_euler('xyz', degrees=True)
-            if np.allclose(offset_euler, 0, atol=0.1):
-                print(f"[Denormalization] {arm_joint}: offset too small, skipping")
-                continue
-
-            # Apply offset to all frames
-            denormalized_rotations = np.zeros_like(current_arm_rotations)
-            for f in range(frame_count):
-                r_current = Rotation.from_euler('xyz', current_arm_rotations[f], degrees=True)
-                r_final = r_current * r_offset
-                denormalized_rotations[f] = r_final.as_euler('xyz', degrees=True)
-
-            _animateRotationKeyFrames(
-                animLayer=animLayer,
-                node=arm_node,
-                euler_angles=denormalized_rotations,
-                frameDuration=frameDuration,
-            )
-
-            print(f"[Denormalization] {arm_joint} (world-space): target_f0={arm_target_f0}, "
-                  f"computed_local={arm_local_new_euler}, offset={offset_euler}")
-
-        # Third pass: handle remaining joints with standard denormalization
-        denormalized_joints = len(PARTIAL_DENORM_JOINTS) + len([a for a in arm_order if a in all_nodes])
+        # Standard denormalization for remaining joints
+        denormalized_joints = 0
 
         for node_name, node in all_nodes.items():
             # Skip joints already handled
@@ -1385,49 +1421,11 @@ Examples:
         if hasattr(root_trans, 'cpu'):
             root_trans = root_trans.detach().cpu().numpy()
 
-    # Step 4: Convert frame 0 only (WITHOUT normalization) to get target HF pose
-    print("\n[Step 3] Converting frame 0 (non-normalized) to get target HF pose...")
-    frame0_output_dir = os.path.join(args.output, "_frame0_reference")
-    os.makedirs(frame0_output_dir, exist_ok=True)
-
-    # Extract frame 0 parameters WITHOUT normalization (original rotations)
-    from simple_convert import extract_smplx_params_from_fbx
-    frame0_params = extract_smplx_params_from_fbx(
-        args.smplx,
-        fps=args.fps,
-        device=device,
-    )
-    # Keep only frame 0
-    frame0_only_params = {
-        "global_orient": frame0_params["global_orient"][0:1],
-        "body_pose": frame0_params["body_pose"][0:1],
-        "left_hand_pose": frame0_params["left_hand_pose"][0:1],
-        "right_hand_pose": frame0_params["right_hand_pose"][0:1],
-        "betas": frame0_params["betas"][0:1],
-        "expression": frame0_params["expression"][0:1],
-    }
-
-    # Convert frame 0 through MHR
-    smplx_mesh2mhr_pytorch_single_identity(
-        smplx_paras=frame0_only_params,
-        smplx_model=smplx_model,
-        output_dir=frame0_output_dir,
-        device=device,
-        fbx_template_path=args.fbx_template,
-        root_translations=None,  # No translation for frame 0 reference
-    )
-
-    # Extract frame 0 HF rotations from the reference FBX
+    # Step 4: Run SMPLX → MHR conversion with normalized parameters
+    # (Frame 0 is now T-pose, so the animation starts from frame 1)
+    print("\n[Step 3] Running SMPLX → MHR conversion (with T-pose at frame 0)...")
     output_fbx_name = os.path.splitext(os.path.basename(args.fbx_template))[0]
-    frame0_ref_fbx = os.path.join(frame0_output_dir, f"{output_fbx_name}_animated.fbx")
-    frame0_hf_rotations = {}
-    if os.path.exists(frame0_ref_fbx):
-        print(f"[Step 3] Extracting frame 0 HF rotations from: {frame0_ref_fbx}")
-        frame0_hf_rotations = extract_frame0_hf_rotations_from_fbx(frame0_ref_fbx, fps=args.fps)
-        print(f"[Step 3] Extracted {len(frame0_hf_rotations)} joint rotations")
 
-    # Step 5: Run SMPLX → MHR conversion with normalized parameters
-    print("\n[Step 4] Running SMPLX → MHR conversion (normalized)...")
     smplx_mesh2mhr_pytorch_single_identity(
         smplx_paras=smplx_paras,
         smplx_model=smplx_model,
@@ -1437,27 +1435,14 @@ Examples:
         root_translations=root_trans,
     )
 
-    # Step 6: Post-process to denormalize (add back frame 0 rotations in HF space)
-    if frame0_hf_rotations:
-        print("\n[Step 5] Post-processing: adding back frame 0 rotations (denormalization)...")
+    # Step 5: Remove the inserted T-pose frame from the output
+    exported_fbx_path = os.path.join(args.output, f"{output_fbx_name}_animated.fbx")
 
-        # Find the exported FBX file
-        exported_fbx_path = os.path.join(args.output, f"{output_fbx_name}_animated.fbx")
-
-        if os.path.exists(exported_fbx_path):
-            # Create denormalized output path
-            denormalized_fbx_path = os.path.join(args.output, f"{output_fbx_name}_animated_denormalized.fbx")
-
-            postprocess_fbx_with_denormalization(
-                input_fbx_path=exported_fbx_path,
-                output_fbx_path=denormalized_fbx_path,
-                frame0_hf_rotations=frame0_hf_rotations,
-                fps=args.fps,
-            )
-        else:
-            print(f"[Warning] Exported FBX not found at {exported_fbx_path}, skipping denormalization")
+    if os.path.exists(exported_fbx_path):
+        print("\n[Step 4] Removing inserted T-pose frame from output...")
+        remove_frame0_from_output(exported_fbx_path, fps=args.fps)
     else:
-        print("[Warning] No frame0_hf_rotations available, skipping denormalization")
+        print(f"[Warning] Exported FBX not found at {exported_fbx_path}")
 
     print(f"\n[Done] Output saved to: {args.output}")
 
