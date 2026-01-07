@@ -570,6 +570,7 @@ def export_mhr_to_fbx_template(
     mhr_model,
     fps: float = 30.0,
     root_translations: np.ndarray = None,
+    spine_upper_offset_cm: float = 0.0,
 ):
     """
     Export MHR animation parameters to an FBX file using a template rig.
@@ -581,6 +582,8 @@ def export_mhr_to_fbx_template(
         mhr_model: MHR model instance for parameter transform
         fps: Frame rate for the animation
         root_translations: Optional (N, 3) array of root translations in meters (for root motion)
+        spine_upper_offset_cm: Offset in cm to apply to SpineUpper bone (positive = up). Used to
+            match the HF rig proportions when converting from SMPL-H to High Fidelity rig.
     """
     if not FBX_AVAILABLE:
         raise ImportError("FBX SDK is required to export animation to FBX files")
@@ -656,9 +659,6 @@ def export_mhr_to_fbx_template(
     quaternions = local_state_np[:, :, 3:7]  # (N, J, 4) - (rx, ry, rz, rw)
     rest_quaternions = rest_local_state_np[0, :, 3:7]  # (J, 4)
 
-    # Compute translation deltas from rest pose
-    translation_deltas = translations - rest_translations[np.newaxis, :, :]  # (N, J, 3)
-
     # Compute rotation deltas from rest pose
     rotation_delta_quats = compute_rotation_deltas(quaternions, rest_quaternions)  # (N, J, 4)
 
@@ -670,9 +670,6 @@ def export_mhr_to_fbx_template(
     print(f"[FBX Export] body_world (idx 0) rest translation (m): {rest_translations[0]}")
     print(f"[FBX Export] root (idx 1) rest translation (m): {rest_translations[1]}")
     print(f"[FBX Export] root (idx 1) frame 0 translation (m): {translations[0, 1]}")
-    print(f"[FBX Export] root (idx 1) frame 50 translation (m): {translations[50, 1]}")
-    print(f"[FBX Export] root (idx 1) frame 0 translation delta (m): {translation_deltas[0, 1]}")
-    print(f"[FBX Export] root (idx 1) frame 50 translation delta (m): {translation_deltas[50, 1]}")
 
     # Load and process FBX
     fbxManager = fbx.FbxManager.Create()
@@ -692,6 +689,19 @@ def export_mhr_to_fbx_template(
 
         print(f"[FBX Export] Found {len(all_nodes)} nodes in template")
         print(f"[FBX Export] Template node names: {list(all_nodes.keys())[:10]}...")
+
+        # Auto-detect if this is a High Fidelity rig (has SpineUpper, SpineMiddle, Chest hierarchy)
+        is_hf_rig = "SpineUpper" in all_nodes and "Chest" in all_nodes and "SpineMiddle" in all_nodes
+
+        # Note: Analysis shows LOD1/MHR and HF rig have identical skeleton from Hips through Chest.
+        # The only difference is the Chest->Neck distance:
+        #   LOD1: c_spine3 -> c_neck = 10.34 cm
+        #   HF:   Chest -> Neck = 13.18 cm
+        #   Difference: 2.84 cm (HF neck is higher)
+        # SpineUpper offset is NOT needed since skeletons match from Hips to Chest.
+
+        if is_hf_rig:
+            print(f"[FBX Export] Auto-detected High Fidelity rig")
 
         # Create joint mapping from MHR to template
         joint_mapping = _get_joint_mapping(all_nodes, joint_names)
@@ -797,6 +807,25 @@ def export_mhr_to_fbx_template(
                 root_motion_applied = True
                 print(f"[FBX Export] Applied root motion to '{target_node_name}'")
 
+            # Apply SpineUpper offset if manually specified
+            # NOTE: Analysis shows LOD1/MHR and HF rig have identical skeleton from Hips to Chest,
+            # so this offset is NOT auto-applied. Only use if manually specified via --spine-upper-offset.
+            if target_node_name == "SpineUpper" and spine_upper_offset_cm != 0.0:
+                initial_trans = node.LclTranslation.Get()
+                # SpineUpper's Y-axis in the HF rig is the vertical direction
+                # Add offset to all frames (static offset, same value each frame)
+                static_translation = np.tile(
+                    np.array([[initial_trans[0], initial_trans[1] + spine_upper_offset_cm, initial_trans[2]]]),
+                    (num_frames, 1)
+                )
+                _animateTranslationKeyFrames(
+                    animLayer=anim_layer,
+                    node=node,
+                    translations=static_translation,
+                    frameDuration=frameDuration,
+                )
+                print(f"[FBX Export] Applied SpineUpper offset: +{spine_upper_offset_cm}cm Y")
+
             animated_joints += 1
 
         print(f"[FBX Export] Animated {animated_joints} joints")
@@ -825,12 +854,19 @@ def get_smplx_params_from_npy(
     smplx_model,
     device: torch.device,
 ) -> dict:
-    """Load SMPLX parameters from .npy file."""
+    """Load SMPLX parameters from .npy file.
+
+    Expected NPY format: (num_frames, 165) where:
+      - [0:3] = global_orient (root rotation)
+      - [3:66] = body_pose (21 joints × 3 axis-angle)
+      - [-90:-45] = left_hand_pose (15 joints × 3)
+      - [-45:] = right_hand_pose (15 joints × 3)
+    """
     smplx_full_poses = np.load(npy_path)
     num_frames = smplx_full_poses.shape[0]
 
     smplx_parameters = {
-        "global_orient": np.zeros((num_frames, 3)),
+        "global_orient": smplx_full_poses[:, 0:3],  # Include root rotation
         "body_pose": smplx_full_poses[:, 3:66],
         "left_hand_pose": smplx_full_poses[:, -90:-45],
         "right_hand_pose": smplx_full_poses[:, -45:],
@@ -851,6 +887,7 @@ def smplx_mesh2mhr_pytorch_single_identity(
     device: torch.device,
     fbx_template_path: str | None = None,
     root_translations: np.ndarray = None,
+    spine_upper_offset_cm: float = 0.0,
 ):
     """
     Convert SMPL(X) meshes to MHR format with single identity.
@@ -862,6 +899,7 @@ def smplx_mesh2mhr_pytorch_single_identity(
         device: PyTorch device
         fbx_template_path: Optional path to FBX template for output
         root_translations: Optional root motion translations (N, 3) in meters
+        spine_upper_offset_cm: Offset in cm to apply to SpineUpper bone (for HF rig)
     """
     os.makedirs(output_dir, exist_ok=True)
 
@@ -925,6 +963,8 @@ def smplx_mesh2mhr_pytorch_single_identity(
         print(f"\n[FBX Template] Exporting animation to: {output_fbx_path}")
         if root_translations is not None:
             print(f"[FBX Template] Root motion: {root_translations.shape[0]} frames, range X=[{root_translations[:, 0].min():.2f}, {root_translations[:, 0].max():.2f}]m")
+        if spine_upper_offset_cm != 0.0:
+            print(f"[FBX Template] SpineUpper offset: +{spine_upper_offset_cm}cm")
         export_mhr_to_fbx_template(
             mhr_parameters=conversion_results.result_parameters,
             template_fbx_path=fbx_template_path,
@@ -932,6 +972,7 @@ def smplx_mesh2mhr_pytorch_single_identity(
             mhr_model=mhr_model,
             fps=30.0,
             root_translations=root_translations,
+            spine_upper_offset_cm=spine_upper_offset_cm,
         )
 
     print(f"Output saved to: {output_dir}")
@@ -996,6 +1037,15 @@ Examples:
         default=None,
         help="Path to FBX template file for output (e.g., high_fidelity_rig.fbx). "
              "The converted MHR animation will be exported to this rig format.",
+    )
+
+    parser.add_argument(
+        "--spine-upper-offset",
+        type=float,
+        required=False,
+        default=0.0,
+        help="Offset in cm to apply to SpineUpper bone (positive = up). "
+             "Used to match HF rig proportions. Typical value: 2.0 for HF rig.",
     )
 
     args = parser.parse_args()
@@ -1074,6 +1124,7 @@ Examples:
         device=device,
         fbx_template_path=args.fbx_template,
         root_translations=root_trans,
+        spine_upper_offset_cm=args.spine_upper_offset,
     )
 
 
