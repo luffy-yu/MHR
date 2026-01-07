@@ -64,7 +64,7 @@ def extract_animation_from_fbx(
     Extract animation data from FBX file.
 
     Returns rotations as euler angles (degrees) for each joint at each frame,
-    plus root translations.
+    plus root translations, and frame 0 rotations for denormalization.
     """
     if not FBX_AVAILABLE:
         raise ImportError("FBX SDK is required")
@@ -135,11 +135,18 @@ def extract_animation_from_fbx(
 
             all_rotations[joint_name] = rotations
 
+        # Store frame 0 rotations for denormalization later
+        frame0_rotations = {
+            joint_name: rotations[0].copy()
+            for joint_name, rotations in all_rotations.items()
+        }
+
         return {
             "rotations": all_rotations,  # euler angles in degrees
             "root_translations": root_translations,
             "frame_count": frame_count,
             "fps": fps,
+            "frame0_rotations": frame0_rotations,  # for denormalization
         }
 
     finally:
@@ -562,7 +569,550 @@ def extract_smplx_params_from_fbx_normalized(
     if root_translations is not None:
         smplx_params["transl"] = torch.from_numpy(root_translations).float().to(device)
 
+    # Also return frame0 rotations for denormalization
+    smplx_params["_frame0_rotations"] = animation_data["frame0_rotations"]
+
     return smplx_params
+
+
+def smplx_mesh2mhr_with_denormalization(
+    smplx_paras: dict,
+    smplx_model,
+    output_dir: str,
+    device: torch.device,
+    fbx_template_path: str,
+    root_translations: np.ndarray = None,
+    frame0_rotations: dict = None,
+):
+    """
+    Convert SMPL(X) meshes to MHR format and export with denormalization.
+
+    This is similar to smplx_mesh2mhr_pytorch_single_identity but adds back
+    the original frame 0 rotations to the final FBX output.
+    """
+    import pymomentum.geometry as pym_geometry
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Compute the SMPLX meshes with single identity and export them
+    input_smpl_vertices = []
+    num_frames = smplx_paras["body_pose"].shape[0]
+
+    print(f"Processing {num_frames} frames...")
+
+    for i in range(num_frames):
+        smplx_vertices = smplx_model(
+            global_orient=smplx_paras["global_orient"][i : i + 1],
+            body_pose=smplx_paras["body_pose"][i : i + 1],
+            betas=smplx_paras["betas"][0:1],
+            expression=smplx_paras["expression"][i : i + 1],
+            left_hand_pose=smplx_paras["left_hand_pose"][i : i + 1],
+            right_hand_pose=smplx_paras["right_hand_pose"][i : i + 1],
+        ).vertices.detach()
+        input_smpl_vertices.append(smplx_vertices)
+        smplx_mesh = trimesh.Trimesh(
+            smplx_vertices.cpu().numpy()[0], smplx_model.faces, process=False
+        )
+        smplx_mesh.export(f"{output_dir}/{i:03d}_smplx.ply")
+
+    input_smpl_vertices = torch.stack(input_smpl_vertices, dim=0)
+
+    # Core conversion code
+    print("Loading default MHR model (LOD 1)...")
+    mhr_model = MHR.from_files(lod=1, device=device)
+
+    print("Creating converter...")
+    converter = Conversion(
+        mhr_model=mhr_model, smpl_model=smplx_model, method="pytorch"
+    )
+
+    print("Converting SMPLX to MHR...")
+    conversion_results = converter.convert_smpl2mhr(
+        smpl_vertices=input_smpl_vertices,
+        smpl_parameters=None,
+        single_identity=True,
+        return_mhr_meshes=True,
+        return_mhr_vertices=False,
+        return_mhr_parameters=True,
+        return_fitting_errors=True,
+    )
+
+    print("Conversion errors:")
+    print(conversion_results.result_errors)
+
+    # Save the PLY results
+    print(f"Exporting {len(conversion_results.result_meshes)} MHR meshes...")
+    for i, mesh in enumerate(conversion_results.result_meshes):
+        mesh.vertices /= 100.0
+        mesh.export(f"{output_dir}/{i:03d}_result_mhr.ply")
+
+    # Export to FBX template with denormalization
+    if fbx_template_path is not None:
+        output_fbx_name = os.path.splitext(os.path.basename(fbx_template_path))[0]
+        output_fbx_path = os.path.join(output_dir, f"{output_fbx_name}_animated.fbx")
+
+        print(f"\n[FBX Template] Exporting animation to: {output_fbx_path}")
+        if root_translations is not None:
+            print(f"[FBX Template] Root motion: {root_translations.shape[0]} frames")
+        if frame0_rotations is not None:
+            print(f"[FBX Template] Denormalizing with frame 0 rotations from {len(frame0_rotations)} joints")
+
+        export_mhr_to_fbx_with_denormalization(
+            mhr_parameters=conversion_results.result_parameters,
+            template_fbx_path=fbx_template_path,
+            output_fbx_path=output_fbx_path,
+            mhr_model=mhr_model,
+            fps=30.0,
+            root_translations=root_translations,
+            frame0_rotations=frame0_rotations,
+        )
+
+    print(f"Output saved to: {output_dir}")
+    return conversion_results.result_parameters
+
+
+def export_mhr_to_fbx_with_denormalization(
+    mhr_parameters: dict,
+    template_fbx_path: str,
+    output_fbx_path: str,
+    mhr_model,
+    fps: float = 30.0,
+    root_translations: np.ndarray = None,
+    frame0_rotations: dict = None,
+):
+    """
+    Export MHR animation parameters to an FBX file with denormalization.
+
+    This adds back the original frame 0 rotations that were removed during normalization.
+    """
+    import pymomentum.geometry as pym_geometry
+
+    print(f"[FBX Export] Loading template: {template_fbx_path}")
+
+    # Get MHR character and skeleton
+    character = mhr_model.character
+    skeleton = character.skeleton
+    param_transform = character.parameter_transform
+
+    # Get parameters
+    lbs_model_params = mhr_parameters.get("lbs_model_params")
+    if lbs_model_params is None:
+        print("[FBX Export] Warning: No lbs_model_params found in MHR results")
+        return
+
+    # Convert to numpy if tensor
+    if hasattr(lbs_model_params, 'cpu'):
+        lbs_model_params = lbs_model_params.detach().cpu().numpy()
+
+    identity_coeffs = mhr_parameters.get("identity_coeffs")
+    if identity_coeffs is not None and hasattr(identity_coeffs, 'cpu'):
+        identity_coeffs = identity_coeffs.detach().cpu().numpy()
+
+    face_expr_coeffs = mhr_parameters.get("face_expr_coeffs")
+    if face_expr_coeffs is not None and hasattr(face_expr_coeffs, 'cpu'):
+        face_expr_coeffs = face_expr_coeffs.detach().cpu().numpy()
+
+    num_frames = lbs_model_params.shape[0]
+
+    # Set default coefficients if not provided
+    if identity_coeffs is None:
+        identity_coeffs = np.zeros((num_frames, 45), dtype=np.float32)
+    if face_expr_coeffs is None:
+        face_expr_coeffs = np.zeros((num_frames, 72), dtype=np.float32)
+
+    # Combine into full model parameters
+    full_model_params = np.concatenate([
+        lbs_model_params,
+        identity_coeffs,
+        face_expr_coeffs,
+    ], axis=1)
+
+    print(f"[FBX Export] Model params shape: {full_model_params.shape}")
+
+    # Convert to joint parameters using pymomentum
+    model_params_torch = torch.tensor(full_model_params, dtype=torch.float32)
+    joint_params = param_transform.apply(model_params_torch)
+
+    # Get local skeleton state
+    local_state = pym_geometry.joint_parameters_to_local_skeleton_state(character, joint_params)
+
+    # Also get the rest pose local state to compute deltas
+    rest_model_params = np.zeros((1, full_model_params.shape[1]), dtype=np.float32)
+    rest_model_params_torch = torch.tensor(rest_model_params, dtype=torch.float32)
+    rest_joint_params = param_transform.apply(rest_model_params_torch)
+    rest_local_state = pym_geometry.joint_parameters_to_local_skeleton_state(character, rest_joint_params)
+
+    local_state_np = local_state.numpy()
+    rest_local_state_np = rest_local_state.numpy()
+    num_joints = local_state_np.shape[1]
+
+    print(f"[FBX Export] Exporting {num_frames} frames, {num_joints} joints at {fps} fps")
+
+    # Extract quaternions
+    quaternions = local_state_np[:, :, 3:7]  # (N, J, 4)
+    rest_quaternions = rest_local_state_np[0, :, 3:7]  # (J, 4)
+
+    # Compute rotation deltas from rest pose
+    rotation_delta_quats = compute_rotation_deltas(quaternions, rest_quaternions)
+
+    # Get joint names from skeleton
+    joint_names = skeleton.joint_names
+
+    # Load and process FBX
+    fbxManager = fbx.FbxManager.Create()
+    ios = fbx.FbxIOSettings.Create(fbxManager, fbx.IOSROOT)
+    fbxManager.SetIOSettings(ios)
+
+    try:
+        # Load the template
+        fbxScene = _loadFbxScene(fbxManager, template_fbx_path)
+
+        # Set time mode
+        timeMode = fbx.FbxTime().ConvertFrameRateToTimeMode(fps)
+        fbxScene.GetGlobalSettings().SetTimeMode(timeMode)
+
+        rootNode = fbxScene.GetRootNode()
+        all_nodes = _collectAllNodes(rootNode)
+
+        print(f"[FBX Export] Found {len(all_nodes)} nodes in template")
+
+        # Create joint mapping from MHR to template
+        joint_mapping = _get_joint_mapping(all_nodes, joint_names)
+        print(f"[FBX Export] Mapped {len(joint_mapping)} joints from MHR to template")
+
+        # Clear existing animations
+        _clearExistingAnimations(fbxScene)
+
+        # Create animation stack and layer
+        frameDuration = 1.0 / fps
+        anim_stack = fbx.FbxAnimStack.Create(fbxScene, "MHR_Animation")
+        anim_layer = fbx.FbxAnimLayer.Create(fbxScene, "BaseLayer")
+        anim_stack.AddMember(anim_layer)
+
+        # Set the animation time span
+        time_start = fbx.FbxTime()
+        time_end = fbx.FbxTime()
+        time_start.SetSecondDouble(0.0)
+        time_end.SetSecondDouble((num_frames - 1) * frameDuration)
+        anim_stack.SetLocalTimeSpan(fbx.FbxTimeSpan(time_start, time_end))
+
+        # Build SMPL-H to HF rig mapping for denormalization
+        # MHR joint name -> SMPL-H joint name
+        MHR_TO_SMPLH = {
+            "root": "Pelvis",
+            "l_upleg": "L_Hip",
+            "r_upleg": "R_Hip",
+            "c_spine0": "Spine1",
+            "l_lowleg": "L_Knee",
+            "r_lowleg": "R_Knee",
+            "c_spine1": "Spine2",
+            "l_foot": "L_Ankle",
+            "r_foot": "R_Ankle",
+            "c_spine2": "Spine3",
+            "l_ball": "L_Foot",
+            "r_ball": "R_Foot",
+            "c_neck": "Neck",
+            "l_clavicle": "L_Collar",
+            "r_clavicle": "R_Collar",
+            "c_head": "Head",
+            "l_uparm": "L_Shoulder",
+            "r_uparm": "R_Shoulder",
+            "l_lowarm": "L_Elbow",
+            "r_lowarm": "R_Elbow",
+            "l_wrist": "L_Wrist",
+            "r_wrist": "R_Wrist",
+        }
+
+        # Apply animation to each joint
+        animated_joints = 0
+        root_motion_applied = False
+
+        for joint_idx, joint_name in enumerate(joint_names):
+            if joint_idx not in joint_mapping:
+                continue
+
+            target_node_name = joint_mapping[joint_idx]
+            node = all_nodes[target_node_name]
+
+            # Get rotation deltas for this joint
+            joint_rotation_deltas = rotation_delta_quats[:, joint_idx]
+
+            # Apply rotation animation
+            initial_rot = node.LclRotation.Get()
+            initial_euler = np.array([initial_rot[0], initial_rot[1], initial_rot[2]])
+            final_rotations = apply_rotation_delta_to_template(
+                joint_rotation_deltas,
+                initial_euler,
+            )
+
+            # DENORMALIZATION: Add back frame 0 rotations from original SMPL-H
+            if frame0_rotations is not None:
+                smplh_name = MHR_TO_SMPLH.get(joint_name)
+                if smplh_name and smplh_name in frame0_rotations:
+                    frame0_euler = frame0_rotations[smplh_name]
+                    # Compose the original frame 0 rotation with each frame's rotation
+                    r_frame0 = Rotation.from_euler('xyz', frame0_euler, degrees=True)
+                    for f in range(num_frames):
+                        r_current = Rotation.from_euler('xyz', final_rotations[f], degrees=True)
+                        # Final = frame0 * current_delta
+                        r_final = r_frame0 * r_current
+                        final_rotations[f] = r_final.as_euler('xyz', degrees=True)
+
+            _animateRotationKeyFrames(
+                animLayer=anim_layer,
+                node=node,
+                euler_angles=final_rotations,
+                frameDuration=frameDuration,
+            )
+
+            # Apply root motion
+            if joint_name in ("body_world", "root") and root_translations is not None and not root_motion_applied:
+                root_trans_cm = root_translations * 100.0
+                initial_trans = node.LclTranslation.Get()
+                initial_offset = np.array([initial_trans[0], initial_trans[1], initial_trans[2]])
+                final_translations = root_trans_cm + initial_offset
+
+                _animateTranslationKeyFrames(
+                    animLayer=anim_layer,
+                    node=node,
+                    translations=final_translations,
+                    frameDuration=frameDuration,
+                )
+                root_motion_applied = True
+                print(f"[FBX Export] Applied root motion to '{target_node_name}'")
+
+            animated_joints += 1
+
+        print(f"[FBX Export] Animated {animated_joints} joints")
+
+        # Save the FBX file
+        exporter = fbx.FbxExporter.Create(fbxManager, "")
+        ios_out = fbxManager.GetIOSettings()
+        ios_out.SetBoolProp(fbx.EXP_FBX_EMBEDDED, True)
+        ios_out.SetBoolProp(fbx.EXP_FBX_MATERIAL, True)
+        ios_out.SetBoolProp(fbx.EXP_FBX_TEXTURE, True)
+
+        if not exporter.Initialize(output_fbx_path, -1, ios_out):
+            raise Exception(f"Failed to initialize FBX exporter: {exporter.GetStatus().GetErrorString()}")
+
+        exporter.Export(fbxScene)
+        exporter.Destroy()
+
+        print(f"[FBX Export] Saved to: {output_fbx_path}")
+
+    finally:
+        fbxManager.Destroy()
+
+
+def extract_frame0_hf_rotations_from_fbx(
+    fbx_path: str,
+    fps: float = 30.0,
+) -> dict:
+    """
+    Extract frame 0 rotations from an HF rig FBX file.
+
+    Returns a dict of HF joint name -> (3,) euler angles at frame 0.
+    """
+    if not FBX_AVAILABLE:
+        raise ImportError("FBX SDK is required")
+
+    fbxManager = fbx.FbxManager.Create()
+    ios = fbx.FbxIOSettings.Create(fbxManager, fbx.IOSROOT)
+    fbxManager.SetIOSettings(ios)
+
+    frame0_rotations = {}
+
+    try:
+        fbxScene = _loadFbxScene(fbxManager, fbx_path)
+        rootNode = fbxScene.GetRootNode()
+        all_nodes = _collectAllNodes(rootNode)
+
+        # Get animation info
+        anim_stack_count = fbxScene.GetSrcObjectCount(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId)
+        )
+        if anim_stack_count == 0:
+            return frame0_rotations
+
+        animStack = fbxScene.GetSrcObject(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId), 0
+        )
+        animLayer = animStack.GetMember(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId), 0
+        )
+
+        timeSpan = animStack.GetLocalTimeSpan()
+        time_start = timeSpan.GetStart().GetSecondDouble()
+
+        # Extract frame 0 rotation for each node
+        for node_name, node in all_nodes.items():
+            rotation = np.zeros(3)
+            for i, channel in enumerate(["X", "Y", "Z"]):
+                curve = node.LclRotation.GetCurve(animLayer, channel)
+                if curve:
+                    # Get value at time_start (frame 0)
+                    fbx_time = fbx.FbxTime()
+                    fbx_time.SetSecondDouble(time_start)
+                    value = curve.Evaluate(fbx_time)
+                    # Handle both scalar and tuple returns from FBX SDK
+                    if isinstance(value, (tuple, list)):
+                        rotation[i] = float(value[0])
+                    else:
+                        rotation[i] = float(value)
+            frame0_rotations[node_name] = rotation
+
+        return frame0_rotations
+
+    finally:
+        fbxManager.Destroy()
+
+
+def postprocess_fbx_with_denormalization(
+    input_fbx_path: str,
+    output_fbx_path: str,
+    frame0_hf_rotations: dict,
+    fps: float = 30.0,
+):
+    """
+    Post-process an exported FBX file to add back frame 0 rotations (denormalization).
+
+    This uses frame 0 rotations that are already in HF rig space (from a reference
+    conversion), not raw SMPL-H rotations.
+
+    Args:
+        input_fbx_path: Path to the FBX file exported by MHR (with normalized rotations)
+        output_fbx_path: Path to save the denormalized FBX file
+        frame0_hf_rotations: dict of HF joint name -> (3,) euler angles from frame 0
+                            These should come from converting frame 0 without normalization
+        fps: Frame rate for the animation
+    """
+    if not FBX_AVAILABLE:
+        raise ImportError("FBX SDK is required")
+
+    print(f"\n[Denormalization Post-Process] Input: {input_fbx_path}")
+    print(f"[Denormalization Post-Process] Output: {output_fbx_path}")
+    print(f"[Denormalization Post-Process] Frame 0 HF rotations from {len(frame0_hf_rotations)} joints")
+
+    fbxManager = fbx.FbxManager.Create()
+    ios = fbx.FbxIOSettings.Create(fbxManager, fbx.IOSROOT)
+    fbxManager.SetIOSettings(ios)
+
+    try:
+        # Load the input FBX
+        fbxScene = _loadFbxScene(fbxManager, input_fbx_path)
+
+        rootNode = fbxScene.GetRootNode()
+        all_nodes = _collectAllNodes(rootNode)
+
+        print(f"[Denormalization] Found {len(all_nodes)} nodes")
+
+        # Get animation info
+        anim_stack_count = fbxScene.GetSrcObjectCount(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId)
+        )
+        if anim_stack_count == 0:
+            print("[Denormalization] Warning: No animation stacks found, nothing to denormalize")
+            return
+
+        animStack = fbxScene.GetSrcObject(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId), 0
+        )
+        animLayer = animStack.GetMember(
+            fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId), 0
+        )
+
+        timeSpan = animStack.GetLocalTimeSpan()
+        time_start = timeSpan.GetStart().GetSecondDouble()
+        time_end = timeSpan.GetStop().GetSecondDouble()
+        duration = time_end - time_start
+        frame_count = max(1, int(duration * fps) + 1)
+        frameDuration = 1.0 / fps
+
+        print(f"[Denormalization] Animation: {duration:.2f}s, {frame_count} frames at {fps} fps")
+
+        # Get the template's rest pose rotations (what frame 0 should be in the normalized output)
+        # We need to compute the delta: frame0_target - frame0_normalized
+        # Then apply this delta to all frames
+
+        # Process each joint
+        denormalized_joints = 0
+
+        for node_name, node in all_nodes.items():
+            # Check if we have frame 0 rotation for this joint
+            if node_name not in frame0_hf_rotations:
+                continue
+
+            frame0_target = frame0_hf_rotations[node_name]
+
+            # Get current rotation animation (normalized - starts from template rest pose)
+            current_rotations = np.zeros((frame_count, 3))
+
+            for i, channel in enumerate(["X", "Y", "Z"]):
+                curve = node.LclRotation.GetCurve(animLayer, channel)
+                if curve:
+                    current_rotations[:, i] = _getAnimCurveKeyframes(
+                        curve, time_start, time_end, frame_count
+                    )
+
+            # Get the current frame 0 rotation (this is the template rest pose)
+            current_frame0 = current_rotations[0].copy()
+
+            # Compute the offset: what we need to add to go from current frame 0 to target frame 0
+            # offset = target - current (in rotation space)
+            r_current_frame0 = Rotation.from_euler('xyz', current_frame0, degrees=True)
+            r_target_frame0 = Rotation.from_euler('xyz', frame0_target, degrees=True)
+
+            # Offset rotation: inv(current) * target
+            r_offset = r_current_frame0.inv() * r_target_frame0
+
+            # Check if offset is significant
+            offset_euler = r_offset.as_euler('xyz', degrees=True)
+            if np.allclose(offset_euler, 0, atol=0.1):
+                continue
+
+            # Apply offset to all frames: new_rotation = current * offset
+            denormalized_rotations = np.zeros_like(current_rotations)
+
+            for f in range(frame_count):
+                r_current = Rotation.from_euler('xyz', current_rotations[f], degrees=True)
+                # Apply offset: current * offset
+                r_final = r_current * r_offset
+                denormalized_rotations[f] = r_final.as_euler('xyz', degrees=True)
+
+            # Re-animate with denormalized rotations
+            _animateRotationKeyFrames(
+                animLayer=animLayer,
+                node=node,
+                euler_angles=denormalized_rotations,
+                frameDuration=frameDuration,
+            )
+
+            denormalized_joints += 1
+
+            # Debug print for key joints
+            if node_name in ("Neck", "LeftArmUpper", "RightArmUpper", "LeftLegUpper", "Hips"):
+                print(f"[Denormalization] {node_name}: target_f0={frame0_target}, "
+                      f"current_f0={current_frame0}, offset={offset_euler}")
+
+        print(f"[Denormalization] Denormalized {denormalized_joints} joints")
+
+        # Save the FBX file
+        exporter = fbx.FbxExporter.Create(fbxManager, "")
+        ios_out = fbxManager.GetIOSettings()
+        ios_out.SetBoolProp(fbx.EXP_FBX_EMBEDDED, True)
+        ios_out.SetBoolProp(fbx.EXP_FBX_MATERIAL, True)
+        ios_out.SetBoolProp(fbx.EXP_FBX_TEXTURE, True)
+
+        if not exporter.Initialize(output_fbx_path, -1, ios_out):
+            raise Exception(f"Failed to initialize FBX exporter: {exporter.GetStatus().GetErrorString()}")
+
+        exporter.Export(fbxScene)
+        exporter.Destroy()
+
+        print(f"[Denormalization] Saved to: {output_fbx_path}")
+
+    finally:
+        fbxManager.Destroy()
 
 
 def main():
@@ -667,8 +1217,49 @@ Examples:
         if hasattr(root_trans, 'cpu'):
             root_trans = root_trans.detach().cpu().numpy()
 
-    # Step 4: Run SMPLX → MHR conversion with normalized parameters
-    print("\n[Step 3] Running SMPLX → MHR conversion...")
+    # Step 4: Convert frame 0 only (WITHOUT normalization) to get target HF pose
+    print("\n[Step 3] Converting frame 0 (non-normalized) to get target HF pose...")
+    frame0_output_dir = os.path.join(args.output, "_frame0_reference")
+    os.makedirs(frame0_output_dir, exist_ok=True)
+
+    # Extract frame 0 parameters WITHOUT normalization (original rotations)
+    from simple_convert import extract_smplx_params_from_fbx
+    frame0_params = extract_smplx_params_from_fbx(
+        args.smplx,
+        fps=args.fps,
+        device=device,
+    )
+    # Keep only frame 0
+    frame0_only_params = {
+        "global_orient": frame0_params["global_orient"][0:1],
+        "body_pose": frame0_params["body_pose"][0:1],
+        "left_hand_pose": frame0_params["left_hand_pose"][0:1],
+        "right_hand_pose": frame0_params["right_hand_pose"][0:1],
+        "betas": frame0_params["betas"][0:1],
+        "expression": frame0_params["expression"][0:1],
+    }
+
+    # Convert frame 0 through MHR
+    smplx_mesh2mhr_pytorch_single_identity(
+        smplx_paras=frame0_only_params,
+        smplx_model=smplx_model,
+        output_dir=frame0_output_dir,
+        device=device,
+        fbx_template_path=args.fbx_template,
+        root_translations=None,  # No translation for frame 0 reference
+    )
+
+    # Extract frame 0 HF rotations from the reference FBX
+    output_fbx_name = os.path.splitext(os.path.basename(args.fbx_template))[0]
+    frame0_ref_fbx = os.path.join(frame0_output_dir, f"{output_fbx_name}_animated.fbx")
+    frame0_hf_rotations = {}
+    if os.path.exists(frame0_ref_fbx):
+        print(f"[Step 3] Extracting frame 0 HF rotations from: {frame0_ref_fbx}")
+        frame0_hf_rotations = extract_frame0_hf_rotations_from_fbx(frame0_ref_fbx, fps=args.fps)
+        print(f"[Step 3] Extracted {len(frame0_hf_rotations)} joint rotations")
+
+    # Step 5: Run SMPLX → MHR conversion with normalized parameters
+    print("\n[Step 4] Running SMPLX → MHR conversion (normalized)...")
     smplx_mesh2mhr_pytorch_single_identity(
         smplx_paras=smplx_paras,
         smplx_model=smplx_model,
@@ -677,6 +1268,28 @@ Examples:
         fbx_template_path=args.fbx_template,
         root_translations=root_trans,
     )
+
+    # Step 6: Post-process to denormalize (add back frame 0 rotations in HF space)
+    if frame0_hf_rotations:
+        print("\n[Step 5] Post-processing: adding back frame 0 rotations (denormalization)...")
+
+        # Find the exported FBX file
+        exported_fbx_path = os.path.join(args.output, f"{output_fbx_name}_animated.fbx")
+
+        if os.path.exists(exported_fbx_path):
+            # Create denormalized output path
+            denormalized_fbx_path = os.path.join(args.output, f"{output_fbx_name}_animated_denormalized.fbx")
+
+            postprocess_fbx_with_denormalization(
+                input_fbx_path=exported_fbx_path,
+                output_fbx_path=denormalized_fbx_path,
+                frame0_hf_rotations=frame0_hf_rotations,
+                fps=args.fps,
+            )
+        else:
+            print(f"[Warning] Exported FBX not found at {exported_fbx_path}, skipping denormalization")
+    else:
+        print("[Warning] No frame0_hf_rotations available, skipping denormalization")
 
     print(f"\n[Done] Output saved to: {args.output}")
 
