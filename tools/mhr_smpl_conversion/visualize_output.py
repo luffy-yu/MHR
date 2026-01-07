@@ -180,9 +180,15 @@ def visualize_conversion_output(output_dir: str, save_html: str | None = None) -
     # Find all subdirectories with PLY files
     subdirs = [d for d in output_path.iterdir() if d.is_dir()]
 
+    # If no subdirectories, check if the directory itself contains PLY files
     if not subdirs:
-        print(f"No subdirectories found in {output_dir}")
-        return
+        ply_files = list(output_path.glob("*.ply"))
+        if ply_files:
+            print(f"No subdirectories found, but found {len(ply_files)} PLY files in {output_dir}")
+            subdirs = [output_path]
+        else:
+            print(f"No subdirectories or PLY files found in {output_dir}")
+            return
 
     print(f"Found {len(subdirs)} output directories:")
     for subdir in subdirs:
