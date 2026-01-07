@@ -1030,23 +1030,45 @@ def postprocess_fbx_with_denormalization(
 
         print(f"[Denormalization] Animation: {duration:.2f}s, {frame_count} frames at {fps} fps")
 
-        # Get the template's rest pose rotations (what frame 0 should be in the normalized output)
-        # We need to compute the delta: frame0_target - frame0_normalized
-        # Then apply this delta to all frames
+        # Joints to SKIP during denormalization (keep normalized)
+        SKIP_JOINTS = {
+            # Skip spine joints that affect overall posture/height
+            "Hips",
+            "SpineLower",
+            "SpineMiddle",
+            "SpineUpper",
+        }
 
-        # Process each joint
-        denormalized_joints = 0
+        # Shoulder joints: apply partial denormalization (X and Z only, skip Y to prevent lowering)
+        PARTIAL_DENORM_JOINTS = {
+            "LeftShoulder",
+            "RightShoulder",
+        }
 
-        for node_name, node in all_nodes.items():
-            # Check if we have frame 0 rotation for this joint
-            if node_name not in frame0_hf_rotations:
+        # Arm joints that need world-space denormalization
+        # These need special handling: compute target world rotation, then derive local rotation
+        ARM_JOINTS = {
+            "LeftArmUpper": "LeftShoulder",
+            "RightArmUpper": "RightShoulder",
+            "LeftArmLower": "LeftArmUpper",
+            "RightArmLower": "RightArmUpper",
+            "LeftHandWrist": "LeftArmLower",
+            "RightHandWrist": "RightArmLower",
+        }
+
+        # First pass: compute shoulder offsets and apply partial denormalization
+        shoulder_offsets = {}  # shoulder_name -> (x_offset, z_offset)
+        denormalized_shoulder_rotations = {}  # store actual shoulder rotations after partial denorm
+
+        for node_name in PARTIAL_DENORM_JOINTS:
+            if node_name not in all_nodes or node_name not in frame0_hf_rotations:
                 continue
 
+            node = all_nodes[node_name]
             frame0_target = frame0_hf_rotations[node_name]
 
-            # Get current rotation animation (normalized - starts from template rest pose)
+            # Get current rotation animation
             current_rotations = np.zeros((frame_count, 3))
-
             for i, channel in enumerate(["X", "Y", "Z"]):
                 curve = node.LclRotation.GetCurve(animLayer, channel)
                 if curve:
@@ -1054,32 +1076,178 @@ def postprocess_fbx_with_denormalization(
                         curve, time_start, time_end, frame_count
                     )
 
-            # Get the current frame 0 rotation (this is the template rest pose)
             current_frame0 = current_rotations[0].copy()
 
-            # Compute the offset: what we need to add to go from current frame 0 to target frame 0
-            # offset = target - current (in rotation space)
+            # Compute X and Z offsets only (skip Y to prevent shoulder lowering)
+            offset_x = frame0_target[0] - current_frame0[0]
+            offset_z = frame0_target[2] - current_frame0[2]
+            shoulder_offsets[node_name] = (offset_x, offset_z)
+
+            # Apply partial offset
+            denormalized_rotations = current_rotations.copy()
+            denormalized_rotations[:, 0] += offset_x
+            denormalized_rotations[:, 2] += offset_z
+
+            # Store the denormalized frame 0 for arm calculations
+            denormalized_shoulder_rotations[node_name] = denormalized_rotations[0].copy()
+
+            _animateRotationKeyFrames(
+                animLayer=animLayer,
+                node=node,
+                euler_angles=denormalized_rotations,
+                frameDuration=frameDuration,
+            )
+
+            print(f"[Denormalization] {node_name} (partial): X_offset={offset_x:.2f}, Z_offset={offset_z:.2f}, Y_skipped")
+
+        # Second pass: handle arm joints using world-space approach
+        # For each arm joint, compute what local rotation achieves the target world rotation
+        # given the parent's new (denormalized) rotation
+        denormalized_arm_rotations = {}  # store for child arm joints
+
+        # Process arms in order from shoulder to wrist
+        arm_order = ["LeftArmUpper", "RightArmUpper", "LeftArmLower", "RightArmLower", "LeftHandWrist", "RightHandWrist"]
+
+        for arm_joint in arm_order:
+            if arm_joint not in ARM_JOINTS:
+                continue
+            if arm_joint not in all_nodes or arm_joint not in frame0_hf_rotations:
+                continue
+
+            parent_joint = ARM_JOINTS[arm_joint]
+            if parent_joint not in all_nodes or parent_joint not in frame0_hf_rotations:
+                continue
+
+            arm_node = all_nodes[arm_joint]
+            parent_node = all_nodes[parent_joint]
+
+            # Get frame 0 target rotations (from the reference HF conversion)
+            arm_target_f0 = frame0_hf_rotations[arm_joint]
+            parent_target_f0 = frame0_hf_rotations[parent_joint]
+
+            # Get current arm animation
+            current_arm_rotations = np.zeros((frame_count, 3))
+            for i, channel in enumerate(["X", "Y", "Z"]):
+                curve = arm_node.LclRotation.GetCurve(animLayer, channel)
+                if curve:
+                    current_arm_rotations[:, i] = _getAnimCurveKeyframes(
+                        curve, time_start, time_end, frame_count
+                    )
+
+            current_arm_f0 = current_arm_rotations[0].copy()
+
+            # Determine the actual parent rotation after denormalization
+            if parent_joint in denormalized_shoulder_rotations:
+                actual_parent_f0 = denormalized_shoulder_rotations[parent_joint]
+            elif parent_joint in denormalized_arm_rotations:
+                actual_parent_f0 = denormalized_arm_rotations[parent_joint]
+            else:
+                # Get current parent animation
+                current_parent_rotations = np.zeros((frame_count, 3))
+                for i, channel in enumerate(["X", "Y", "Z"]):
+                    curve = parent_node.LclRotation.GetCurve(animLayer, channel)
+                    if curve:
+                        current_parent_rotations[:, i] = _getAnimCurveKeyframes(
+                            curve, time_start, time_end, frame_count
+                        )
+                actual_parent_f0 = current_parent_rotations[0].copy()
+
+            # Compute what the arm's local rotation should be to preserve world rotation:
+            #
+            # In the target pose (frame0_hf_rotations):
+            #   arm_world_target = parent_target * arm_target
+            #
+            # After partial shoulder fix:
+            #   arm_world_new = actual_parent * arm_local_new
+            #
+            # We want arm_world_new = arm_world_target
+            # So: arm_local_new = inv(actual_parent) * parent_target * arm_target
+
+            r_parent_target = Rotation.from_euler('xyz', parent_target_f0, degrees=True)
+            r_arm_target = Rotation.from_euler('xyz', arm_target_f0, degrees=True)
+            r_actual_parent = Rotation.from_euler('xyz', actual_parent_f0, degrees=True)
+
+            # Target world rotation (what arm should look like in world space)
+            r_arm_world_target = r_parent_target * r_arm_target
+
+            # New local rotation to achieve same world rotation given modified parent
+            r_arm_local_new = r_actual_parent.inv() * r_arm_world_target
+
+            arm_local_new_euler = r_arm_local_new.as_euler('xyz', degrees=True)
+
+            # Store for child joints
+            denormalized_arm_rotations[arm_joint] = arm_local_new_euler
+
+            # Compute offset from current arm frame 0 to new target
+            r_current_arm_f0 = Rotation.from_euler('xyz', current_arm_f0, degrees=True)
+            r_offset = r_current_arm_f0.inv() * r_arm_local_new
+
+            offset_euler = r_offset.as_euler('xyz', degrees=True)
+            if np.allclose(offset_euler, 0, atol=0.1):
+                print(f"[Denormalization] {arm_joint}: offset too small, skipping")
+                continue
+
+            # Apply offset to all frames
+            denormalized_rotations = np.zeros_like(current_arm_rotations)
+            for f in range(frame_count):
+                r_current = Rotation.from_euler('xyz', current_arm_rotations[f], degrees=True)
+                r_final = r_current * r_offset
+                denormalized_rotations[f] = r_final.as_euler('xyz', degrees=True)
+
+            _animateRotationKeyFrames(
+                animLayer=animLayer,
+                node=arm_node,
+                euler_angles=denormalized_rotations,
+                frameDuration=frameDuration,
+            )
+
+            print(f"[Denormalization] {arm_joint} (world-space): target_f0={arm_target_f0}, "
+                  f"computed_local={arm_local_new_euler}, offset={offset_euler}")
+
+        # Third pass: handle remaining joints with standard denormalization
+        denormalized_joints = len(PARTIAL_DENORM_JOINTS) + len([a for a in arm_order if a in all_nodes])
+
+        for node_name, node in all_nodes.items():
+            # Skip joints already handled
+            if node_name in SKIP_JOINTS:
+                continue
+            if node_name in PARTIAL_DENORM_JOINTS:
+                continue
+            if node_name in ARM_JOINTS:
+                continue
+
+            if node_name not in frame0_hf_rotations:
+                continue
+
+            frame0_target = frame0_hf_rotations[node_name]
+
+            # Get current rotation animation
+            current_rotations = np.zeros((frame_count, 3))
+            for i, channel in enumerate(["X", "Y", "Z"]):
+                curve = node.LclRotation.GetCurve(animLayer, channel)
+                if curve:
+                    current_rotations[:, i] = _getAnimCurveKeyframes(
+                        curve, time_start, time_end, frame_count
+                    )
+
+            current_frame0 = current_rotations[0].copy()
+
+            # Compute the offset
             r_current_frame0 = Rotation.from_euler('xyz', current_frame0, degrees=True)
             r_target_frame0 = Rotation.from_euler('xyz', frame0_target, degrees=True)
-
-            # Offset rotation: inv(current) * target
             r_offset = r_current_frame0.inv() * r_target_frame0
 
-            # Check if offset is significant
             offset_euler = r_offset.as_euler('xyz', degrees=True)
             if np.allclose(offset_euler, 0, atol=0.1):
                 continue
 
-            # Apply offset to all frames: new_rotation = current * offset
+            # Apply offset to all frames
             denormalized_rotations = np.zeros_like(current_rotations)
-
             for f in range(frame_count):
                 r_current = Rotation.from_euler('xyz', current_rotations[f], degrees=True)
-                # Apply offset: current * offset
                 r_final = r_current * r_offset
                 denormalized_rotations[f] = r_final.as_euler('xyz', degrees=True)
 
-            # Re-animate with denormalized rotations
             _animateRotationKeyFrames(
                 animLayer=animLayer,
                 node=node,
@@ -1090,7 +1258,7 @@ def postprocess_fbx_with_denormalization(
             denormalized_joints += 1
 
             # Debug print for key joints
-            if node_name in ("Neck", "LeftArmUpper", "RightArmUpper", "LeftLegUpper", "Hips"):
+            if node_name in ("Neck", "LeftLegUpper", "Head"):
                 print(f"[Denormalization] {node_name}: target_f0={frame0_target}, "
                       f"current_f0={current_frame0}, offset={offset_euler}")
 
